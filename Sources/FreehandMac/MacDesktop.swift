@@ -8,7 +8,10 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
     public var onSay: ((String) -> Void)?
     /// Moves Freehand's own pointer, drawn on screen: where (top-left origin), what it is doing, travel time, and whether it clicks on arrival.
     public var onPoint: ((CGPoint, String, Double, Bool) -> Void)?
+    /// Large text for actions the pointer cannot show: the keys or the action, and what a shortcut does.
+    public var onBadge: ((String, String) -> Void)?
     private var pointer: CGPoint?
+    private var shortcuts: [pid_t: [String: String]] = [:], badges = 0
     private let lock = NSLock()
     private var elements: [String: AXNode] = [:], woken = Set<pid_t>()
     public init() {}
@@ -38,6 +41,49 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         let a = AXNode.app(f.processIdentifier)
         a.set("AXManualAccessibility", kCFBooleanTrue)
         if ["com.google.Chrome", "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac"].contains(f.bundleIdentifier) { a.set("AXEnhancedUserInterface", kCFBooleanTrue) }
+        let pid = f.processIdentifier
+        Task.detached { [self] in let s = Self.readShortcuts(pid); lock.withLock { shortcuts[pid] = s } } // ready before the first shortcut is pressed
+    }
+
+    /// The app's own names for its shortcuts, from its menus.
+    private static func readShortcuts(_ pid: pid_t) -> [String: String] {
+        var out: [String: String] = [:]
+        let end = Date().addingTimeInterval(4)
+        for top in AXNode.app(pid).node(kAXMenuBarAttribute)?.nodes(kAXChildrenAttribute).dropFirst() ?? [] {
+            for item in top.nodes(kAXChildrenAttribute).first?.nodes(kAXChildrenAttribute).prefix(60) ?? [] {
+                if Date() > end { return out }
+                let key = item.string(kAXMenuItemCmdCharAttribute).lowercased()
+                guard !key.isEmpty, let m = (item.get(kAXMenuItemCmdModifiersAttribute) as? NSNumber)?.intValue, out["\(m)\(key)"] == nil else { continue }
+                let t = item.string(kAXTitleAttribute).replacingOccurrences(of: "…", with: "")
+                out["\(m)\(key)"] = ["Undo", "Redo"].first { t.hasPrefix($0) } ?? t // "Undo Typing" would go stale
+            }
+        }
+        return out
+    }
+    /// What a shortcut does in the front app. nil while its menus are still being read.
+    private func shortcutName(_ k: KeyChord) -> String? {
+        guard !k.flags.intersection([.maskCommand, .maskControl]).isEmpty, let pid = front?.processIdentifier else { return "" }
+        return shortcutName(k, pid)
+    }
+    private func shortcutName(_ k: KeyChord, _ pid: pid_t) -> String? {
+        let m = (k.flags.contains(.maskShift) ? 1 : 0) | (k.flags.contains(.maskAlternate) ? 2 : 0) | (k.flags.contains(.maskControl) ? 4 : 0) | (k.flags.contains(.maskCommand) ? 0 : 8)
+        return lock.withLock { shortcuts[pid].map { $0["\(m)\(k.name)"] ?? "" } }
+    }
+    private func badge(_ title: String, _ detail: String) {
+        lock.withLock { badges += 1 }; onBadge?(title, detail)
+    }
+    private func badge(_ k: KeyChord) {
+        let name = shortcutName(k), pid = front?.processIdentifier ?? 0
+        badge(k.symbols, name ?? "")
+        guard name == nil else { return }
+        let mine = lock.withLock { badges }
+        Task.detached { [self] in // the keys show at once; the name follows
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard lock.withLock({ badges }) == mine else { return }
+                if let s = shortcutName(k, pid) { if !s.isEmpty { onBadge?(k.symbols, s) }; return }
+            }
+        }
     }
 
     // MARK: Safety context
@@ -102,6 +148,22 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         try show(p, label, click: click, stop)
     }
 
+    /// The browser that opens links, when it is in front.
+    private var browserInFront: Bool { front?.bundleURL == NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!) }
+    private func showAddress(_ label: String, _ stop: StopFlag) throws {
+        guard let w = frontWindow(), let r = w.frame else { return }
+        var queue = [w], i = 0, hit: AXNode?
+        let end = Date().addingTimeInterval(0.3)
+        while i < queue.count, hit == nil, Date() < end {
+            let n = queue[i], role = n.role; i += 1
+            if role == "AXWebArea" { continue } // the page itself
+            if ["AXTextField", "AXComboBox"].contains(role), let f = n.frame, f.width > 150, f.minY < r.minY + 160 { hit = n }
+            queue += n.nodes(kAXChildrenAttribute)
+        }
+        let p = hit?.frame.map { CGPoint(x: $0.minX + min(120, $0.width / 2), y: $0.midY) } ?? CGPoint(x: r.midX, y: r.minY + 20)
+        try show(p, label, stop)
+    }
+
     public func perform(_ a: Action, stop: StopFlag) async throws -> String {
         let dismisses = a.kind == .click || (a.kind == .key && ["return", "escape", "space"].contains(KeyMap.parse(a.keys ?? "")?.name ?? ""))
         let menuWasOpen = dismisses && Screen.menuIsOpen()
@@ -120,11 +182,12 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         case .drag: try show(at(), "Dragging", stop)
         case .scroll: try show(at(), "Scrolling", stop)
         case .type: try show(focused(), "Typing", stop)
-        case .key: try show(nil as AXNode?, a.keys!, stop)
+        case .key:
+            wake()
+            badge(KeyMap.parse(a.keys!)!)
         case .press: try show(element(a.element), "", click: true, stop)
         case .setValue: try show(element(a.element), "Typing", stop)
-        case .openApp, .openURL, .openPath: try show(nil as AXNode?, "Opening \(a.text!.prefix(40))", stop)
-        default: break
+        default: if let b = a.badge { badge(b, "") }
         }
         switch a.kind {
         case .click: try Input.click(at(), button: a.button, count: a.count ?? 1, flags: KeyMap.flags(a.modifiers), stop: stop)
@@ -145,13 +208,21 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         case .openApp: return try await openApp(a.text!, stop)
         case .openURL:
             let s = a.text!
-            guard let u = URL(string: s.contains(":") ? s : "https://" + s), NSWorkspace.shared.open(u) else { throw CodexError(message: "could not open \(s)") }
+            guard let u = URL(string: s.contains(":") ? s : "https://" + s) else { throw CodexError(message: "could not open \(s)") }
+            let web = ["http", "https"].contains(u.scheme?.lowercased() ?? ""), ready = browserInFront
+            if web, ready { try showAddress("Opening \(a.site)", stop) } else { badge("Opening \(a.site)", "") }
+            guard NSWorkspace.shared.open(u) else { throw CodexError(message: "could not open \(s)") }
+            if web, !ready {
+                let end = Date().addingTimeInterval(1.5)
+                while Date() < end, !browserInFront { try await pause(0.03, stop) }
+                if browserInFront { try showAddress("Opening \(a.site)", stop) }
+            }
             try await pause(0.5, stop)
         case .openPath:
             let p = (a.text! as NSString).expandingTildeInPath
             guard FileManager.default.fileExists(atPath: p), NSWorkspace.shared.open(URL(fileURLWithPath: p)) else { throw CodexError(message: "no such file: \(p)") }
             try await pause(0.4, stop)
-        case .menu: return try menu(a.path, stop)
+        case .menu: return try await menu(a.path, stop)
         case .press:
             guard let e = element(a.element) else { throw CodexError(message: "unknown element; call read_ui again") }
             if !e.press() { // some controls only answer to a real click
@@ -216,23 +287,51 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         throw CodexError(message: "\(name) did not come to the front")
     }
 
-    private func menu(_ path: [String], _ stop: StopFlag) throws -> String {
+    /// Opens the menu and goes to the item, so the choice can be seen. An item that does not appear is chosen directly.
+    private func menu(_ path: [String], _ stop: StopFlag) async throws -> String {
         func clean(_ s: String) -> String { s.lowercased().replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "").trimmingCharacters(in: .whitespaces) }
-        guard let f = front, var level = AXNode.app(f.processIdentifier).node(kAXMenuBarAttribute) else { throw CodexError(message: "no menu bar") }
-        for (i, name) in path.enumerated() {
+        func find(_ name: String, in level: AXNode) throws -> AXNode {
             let items = level.nodes(kAXChildrenAttribute)
-            guard let hit = items.first(where: { clean($0.string(kAXTitleAttribute)) == clean(name) }) else {
-                throw CodexError(message: "no “\(name)”. Available: \(items.map { $0.string(kAXTitleAttribute) }.filter { !$0.isEmpty }.prefix(40).joined(separator: ", "))")
-            }
-            if i == 0 { try show(hit, path.joined(separator: " > "), click: true, stop) }
-            if i == path.count - 1 {
-                if (hit.get(kAXEnabledAttribute) as? Bool) == false { throw CodexError(message: "“\(name)” is disabled right now") }
-                hit.press(); return "chose \(path.joined(separator: " > "))"
-            }
-            guard let sub = hit.nodes(kAXChildrenAttribute).first else { throw CodexError(message: "“\(name)” has no submenu") }
-            level = sub
+            if let hit = items.first(where: { clean($0.string(kAXTitleAttribute)) == clean(name) }) { return hit }
+            throw CodexError(message: "no “\(name)”. Available: \(items.map { $0.string(kAXTitleAttribute) }.filter { !$0.isEmpty }.prefix(40).joined(separator: ", "))")
         }
-        return "ok"
+        func submenu(_ n: AXNode, _ name: String) throws -> AXNode {
+            guard let m = n.nodes(kAXChildrenAttribute).first else { throw CodexError(message: "“\(name)” has no submenu") }
+            return m
+        }
+        func check(_ n: AXNode, _ name: String) throws { if (n.get(kAXEnabledAttribute) as? Bool) == false { throw CodexError(message: "“\(name)” is disabled right now") } }
+        guard let f = front, let bar = AXNode.app(f.processIdentifier).node(kAXMenuBarAttribute) else { throw CodexError(message: "no menu bar") }
+        let chosen = "chose \(path.joined(separator: " > "))", last = path.count - 1
+        var hits: [AXNode] = [], level = bar
+        for (i, name) in path.enumerated() { // the whole path is checked before anything opens
+            let hit = try find(name, in: level); hits.append(hit)
+            if i == last { try check(hit, name) } else { level = try submenu(hit, name) }
+        }
+
+        try show(hits[0], path[0], click: true, stop)
+        hits[0].press()
+        var open = true
+        defer { if open { AXUIElementPerformAction(hits[0].nodes(kAXChildrenAttribute).first?.ref ?? hits[0].ref, kAXCancelAction as CFString) } } // never leave a menu hanging open
+        level = try submenu(hits[0], path[0])
+        for i in 1...last {
+            var hit = try find(path[i], in: level) // an app may rebuild a menu as it opens
+            let end = Date().addingTimeInterval(0.5)
+            var seen = false
+            while !seen, Date() < end {
+                if stop.isSet { throw Stopped() }
+                if Screen.menuIsOpen(), let r = hit.frame, r.width > 4, r.height > 4, r.intersects(screen.map.display) { seen = true; break }
+                try await Task.sleep(for: .milliseconds(20)); hit = try find(path[i], in: level)
+            }
+            if seen { try show(hit, "", click: i == last, stop) }
+            if i == last {
+                try check(hit, path[i]); hit.press()
+                await Screen.waitForMenuToClose(); open = Screen.menuIsOpen()
+                return chosen
+            }
+            if seen { hit.press() } // opens the submenu
+            level = try submenu(hit, path[i])
+        }
+        return chosen
     }
 
     private func window(_ op: String) throws {

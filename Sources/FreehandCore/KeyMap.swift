@@ -42,3 +42,13 @@ public enum KeyMap {
         return KeyChord(code: code, flags: f, name: key)
     }
 }
+
+extension KeyChord {
+    /// As macOS writes it in menus: ⇧⌘A.
+    public var symbols: String {
+        let mods: [(CGEventFlags, String)] = [(.maskSecondaryFn, "fn "), (.maskControl, "⌃"), (.maskAlternate, "⌥"), (.maskShift, "⇧"), (.maskCommand, "⌘")]
+        let keys = ["return": "Return", "escape": "Esc", "tab": "Tab", "space": "Space", "delete": "⌫", "forwarddelete": "⌦", "left": "←", "right": "→", "up": "↑", "down": "↓",
+                    "home": "Home", "end": "End", "pageup": "Page Up", "pagedown": "Page Down"]
+        return mods.filter { flags.contains($0.0) }.map(\.1).joined() + (keys[name] ?? name.uppercased())
+    }
+}

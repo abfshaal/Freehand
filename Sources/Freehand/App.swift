@@ -26,6 +26,7 @@ import FreehandMac
         desktop.onHighlight = { r, t in DispatchQueue.main.async { self.overlay.highlight(r, t) } }
         desktop.onSay = { t in DispatchQueue.main.async { self.overlay.write(t) } }
         desktop.onPoint = { p, label, time, click in DispatchQueue.main.async { self.overlay.point(p, label, time, click: click) } }
+        desktop.onBadge = { title, detail in DispatchQueue.main.async { self.overlay.showBadge(title, detail) } }
         listener.onLevel = { l in DispatchQueue.main.async { self.overlay.state.level = l } }
         let talk = self.talk
         talk.status = { [weak self] in await self?.status() ?? (nil, nil) }

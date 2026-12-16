@@ -75,6 +75,30 @@ public struct Action: Equatable, Sendable {
         default: return kind.rawValue
         }
     }
+
+    /// Shown large on screen for actions that have no place on screen for the pointer to go to.
+    public var badge: String? {
+        switch kind {
+        case .key: return KeyMap.parse(keys ?? "")?.symbols
+        case .openApp: return "Opening \(text!)"
+        case .openPath: return "Opening \((text! as NSString).lastPathComponent)"
+        case .window:
+            return ["left": "Window to the left half", "right": "Window to the right half", "maximize": "Window fills the screen", "center": "Window to the center",
+                    "minimize": "Minimize window", "close": "Close window", "fullscreen": "Full screen on or off"][op!]
+        case .media: return ["playpause": "Play or pause", "next": "Next track", "previous": "Previous track", "mute": "Mute on or off"][op!]
+        case .setVolume: return "Volume \(Int(max(0, min(100, value!))))%"
+        case .clipboardSet: return "Copied to the clipboard"
+        case .clipboardGet: return "Reading the clipboard"
+        case .applescript: return "Running the script you allowed"
+        default: return nil
+        }
+    }
+    /// The site an open_url goes to, without the rest of the address.
+    public var site: String {
+        let s = text ?? ""
+        guard let h = URL(string: s.contains(":") ? s : "https://" + s)?.host() else { return String(s.prefix(40)) }
+        return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+    }
 }
 
 public enum Tools {

@@ -226,4 +226,17 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(a.filter { $0.hasPrefix("mcp_servers.") }, ["mcp_servers.blender.enabled=false", "mcp_servers.node_repl.enabled=false"])
         XCTAssertFalse(a.contains("code_mode_host"))
     }
+
+    func testActionsWithoutAPlaceOnScreenHaveABadge() throws {
+        func badge(_ d: [String: Any]) throws -> String? { try Action.parse(d).badge }
+        XCTAssertEqual(try badge(["type": "key", "keys": "cmd+shift+a"]), "⇧⌘A")
+        XCTAssertEqual(try badge(["type": "key", "keys": "enter"]), "Return")
+        XCTAssertEqual(try badge(["type": "open_app", "text": "Google Chrome"]), "Opening Google Chrome")
+        XCTAssertEqual(try badge(["type": "set_volume", "value": 130]), "Volume 100%")
+        XCTAssertEqual(try badge(["type": "window", "op": "left"]), "Window to the left half")
+        XCTAssertNil(try badge(["type": "click", "x": 1, "y": 1]), "the pointer shows this one")
+        XCTAssertNil(try badge(["type": "type", "text": "private"]), "typed text is never repeated on screen")
+        XCTAssertEqual(try Action.parse(["type": "open_url", "text": "https://www.youtube.com/results?search_query=x"]).site, "youtube.com")
+        XCTAssertEqual(try Action.parse(["type": "open_url", "text": "mail.google.com"]).site, "mail.google.com")
+    }
 }

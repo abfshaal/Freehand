@@ -82,6 +82,21 @@ private struct PointerView: View {
     }
 }
 
+@MainActor private final class BadgeState: ObservableObject { @Published var title = ""; @Published var detail = "" }
+/// Shortcuts and other actions that happen nowhere in particular.
+private struct BadgeView: View {
+    @ObservedObject var s: BadgeState
+    var body: some View {
+        VStack(spacing: 4) {
+            Text(s.title).font(.system(size: 26, weight: .bold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.6)
+            if !s.detail.isEmpty { Text(s.detail).font(.system(size: 14, weight: .medium)).opacity(0.85).lineLimit(1) }
+        }
+        .foregroundStyle(.white).padding(.horizontal, 24).padding(.vertical, 12)
+        .background(.blue, in: RoundedRectangle(cornerRadius: 16)).shadow(radius: 5, y: 2)
+        .frame(width: 520, height: 96)
+    }
+}
+
 private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
 
 @MainActor final class Overlay {
@@ -89,6 +104,8 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
     /// What to show between events during a live conversation; nil hides the panel.
     var resting: (() -> Void)?
     private let pill: NSPanel, marks: NSPanel, hand: NSPanel, handState = PointerState()
+    private let badge: NSPanel, badgeState = BadgeState()
+    private var hideBadge: DispatchWorkItem?
     private var note: NSPanel?, hideNote: DispatchWorkItem?, hideHand: DispatchWorkItem?
     private var confirmPanel: NSPanel?, askPanel: NSPanel?, pending: ((Bool) -> Void)?, hide: DispatchWorkItem?, clear: DispatchWorkItem?
 
@@ -108,6 +125,7 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
         pill = Self.panel(Pill(s: state)); pill.ignoresMouseEvents = true // the agent clicks straight through it
         marks = Self.panel(Color.clear); marks.ignoresMouseEvents = true
         hand = Self.panel(PointerView(s: handState)); hand.ignoresMouseEvents = true
+        badge = Self.panel(BadgeView(s: badgeState)); badge.ignoresMouseEvents = true
         hand.level = .screenSaver // above menus, so a click on a menu item is visible too
     }
 
@@ -126,6 +144,13 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
         }
         if click { DispatchQueue.main.asyncAfter(deadline: .now() + time) { self.handState.clicks += 1 } }
         restPointer(after: 12)
+    }
+    func showBadge(_ title: String, _ detail: String) {
+        badgeState.title = title; badgeState.detail = detail; handState.label = ""
+        Self.place(badge, bottom: 140); badge.orderFrontRegardless()
+        hideBadge?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.badge.orderOut(nil) }
+        hideBadge = w; DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: w)
     }
     func restPointer(after t: Double = 1.2) {
         hideHand?.cancel()

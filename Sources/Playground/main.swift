@@ -21,6 +21,9 @@ final class Play: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         status.frame = NSRect(x: 120, y: 24, width: 300, height: 20); v.addSubview(status)
         let bar = NSMenu(), a = NSMenuItem(), d = NSMenuItem(); bar.addItem(a); bar.addItem(d); a.submenu = NSMenu(title: "Playground")
         let dm = NSMenu(title: "Demo"); d.submenu = dm; let mi = NSMenuItem(title: "Flip Switch", action: #selector(flip), keyEquivalent: ""); mi.target = self; dm.addItem(mi)
+        let more = NSMenuItem(title: "More", action: nil, keyEquivalent: ""), mm = NSMenu(title: "More"); more.submenu = mm; dm.addItem(more)
+        let deep = NSMenuItem(title: "Deep Switch", action: #selector(flipDeep), keyEquivalent: "d"); deep.keyEquivalentModifierMask = [.command, .shift]; deep.target = self; mm.addItem(deep)
+        let ping = NSMenuItem(title: "Ping Server…", action: #selector(pingIt), keyEquivalent: "p"); ping.target = self; dm.addItem(ping)
         NSApp.mainMenu = bar
         NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) { e in
             let hit = e.window?.contentView?.hitTest(e.locationInWindow)
@@ -35,6 +38,8 @@ final class Play: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     @objc func save() { events.append("SAVED"); state["saves"] = (state["saves"] as? Int ?? 0) + 1; state["saved"] = true; status.stringValue = "Saved"; write() }
     @objc func del() { state["deleted"] = true; status.stringValue = "Deleted"; write() }
     @objc func flip() { state["menu"] = true; status.stringValue = "Switch flipped"; write() }
+    @objc func flipDeep() { state["deep"] = true; status.stringValue = "Deep switch flipped"; write() }
+    @objc func pingIt() { state["ping"] = true; status.stringValue = "Pinged"; write() }
     @objc func write() {
         state["events"] = events; state["name"] = name.stringValue; state["passwordLength"] = secret.stringValue.count; state["subscribe"] = sub.state == .on; state["size"] = size.titleOfSelectedItem
         try? JSONSerialization.data(withJSONObject: state, options: .sortedKeys).write(to: URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "/dev/null"))
