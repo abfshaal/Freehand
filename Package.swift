@@ -1,0 +1,21 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Freehand",
+    platforms: [.macOS(.v14)],
+    dependencies: [
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.7")
+    ],
+    targets: [
+        // Pure logic: actions, safety rules, Codex protocol, agent loop. No screen access.
+        .target(name: "FreehandCore"),
+        // macOS side: capture, input, Accessibility, speech.
+        .target(name: "FreehandMac", dependencies: ["FreehandCore", .product(name: "FluidAudio", package: "FluidAudio")]),
+        .executableTarget(name: "Freehand", dependencies: ["FreehandCore", "FreehandMac"]),
+        // A harmless window with known controls, used by scripts/e2e.sh.
+        .executableTarget(name: "Playground"),
+        .testTarget(name: "FreehandCoreTests", dependencies: ["FreehandCore"]),
+    ],
+    swiftLanguageModes: [.v5]
+)

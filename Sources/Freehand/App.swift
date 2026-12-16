@@ -1,0 +1,240 @@
+import AppKit
+import AVFoundation
+import Carbon.HIToolbox
+import FreehandCore
+import FreehandMac
+
+@MainActor final class App: NSObject, NSApplicationDelegate {
+    let overlay = Overlay(), desktop = MacDesktop(), monitor = TakeoverMonitor(), listener = Listener(), ollama = OllamaServer(), gate = Gate(), transcriber = Transcriber()
+    lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate] in await gate.classify($0, doing: $1, assistantSaid: $2, partial: $3) })
+    var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
+    var live = false, busy = false, idle: Timer?, lastUseful = Date()
+    var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
+    var said = "", asked = false, tokens = (all: 0, fresh: 0, calls: 0), session = 0, tokenItem: NSMenuItem?
+
+    init(oneShot: String?) { self.oneShot = oneShot }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        let env = ProcessInfo.processInfo.environment
+        let screen = desktop.screen
+        if let holo = env["FREEHAND_HOLO_URL"].flatMap(URL.init(string:)) {
+            let think = env["FREEHAND_HOLO_THINK"] != nil
+            agent = Agent(desktop: desktop, ui: Bridge(app: self)) { HoloClient(url: holo, think: think) { screen.map.image } }
+        } else {
+            agent = Agent(desktop: desktop, ui: Bridge(app: self), model: env["FREEHAND_MODEL"] ?? "gpt-6.1-terra", effort: env["FREEHAND_EFFORT"] ?? "low")
+        }
+        desktop.onHighlight = { r, t in DispatchQueue.main.async { self.overlay.highlight(r, t) } }
+        desktop.onSay = { t in DispatchQueue.main.async { self.overlay.write(t) } }
+        desktop.onPoint = { p, label, time, click in DispatchQueue.main.async { self.overlay.point(p, label, time, click: click) } }
+        listener.onLevel = { l in DispatchQueue.main.async { self.overlay.state.level = l } }
+        let talk = self.talk
+        talk.status = { [weak self] in await self?.status() ?? (nil, nil) }
+        talk.onCue = { [weak self] c in await self?.cue(c) }
+        listener.onPartial = { talk.feed($0, final: false) }
+        listener.onPhrase = { talk.feed($0, final: true, cut: $1) }
+        listener.onSpeech = { on in DispatchQueue.main.async { self.talking = on; self.lastSpeech = Date() }; if on { Task { if await self.live { try? await self.desktop.screen.begin() } } } } // capture is ready before the sentence ends
+        let flag = agent.stopFlag
+        monitor.onTakeover = { why in
+            flag.set() // halts input immediately, before anything else is scheduled
+            DispatchQueue.main.async { self.log("takeover: \(why)"); self.stop() }
+        }
+        if let task = oneShot, task.hasPrefix("[") { // developer mode: run actions without the model
+            startMonitor(); monitor.arm(true)
+            Task {
+                let list = (try? JSONSerialization.jsonObject(with: Data(task.utf8))) as? [[String: Any]] ?? []
+                let r = await agent.run(tool: "act", ["actions": list]), items = r["contentItems"] as? [[String: Any]] ?? []
+                log(items.first?["text"] as? String ?? "")
+                if let out = ProcessInfo.processInfo.environment["FREEHAND_SHOT"], let u = items.last?["imageUrl"] as? String, let d = Data(base64Encoded: String(u.dropFirst(23))) { try? d.write(to: URL(fileURLWithPath: out)) }
+                exit(r["success"] as? Bool == true ? 0 : 1)
+            }
+            return
+        }
+        if let task = oneShot {
+            // Warm up first, as the menu bar app does, so timings reflect normal use.
+            Task { try? await agent.warmUp(); try? await Task.sleep(for: .seconds(4)); begin(task) }
+            return
+        }
+
+        askForPermissions()
+        let key = HotKeys.shared.add(kVK_Space) { if $0 { self.toggleLive() } }
+        let type = HotKeys.shared.add(kVK_ANSI_T) { if $0 { self.typeRequest() } }
+        _ = HotKeys.shared.add(kVK_ANSI_Y) { if $0, self.overlay.isConfirming { self.overlay.answer(true) } }
+        buildMenu()
+        if !key || !type { overlay.show(.error, "A shortcut is taken by another app", "Use the menu bar icon instead", hideAfter: 8) }
+        Task {
+            do { try await agent.warmUp() } catch { overlay.show(.error, "Codex is not ready", error.localizedDescription, hideAfter: 10) }
+        }
+        Task {
+            overlay.show(.busy, "Loading the speech model", "The first time downloads it")
+            do {
+                try await transcriber.load { p in DispatchQueue.main.async { self.overlay.state.detail = "\(Int(p * 100))%" } }
+                overlay.show(.done, "Ready", "Press ⌃⌥Space to start a conversation, or ⌃⌥T to type", hideAfter: 5)
+                if ProcessInfo.processInfo.environment["FREEHAND_PLAY"] != nil { startLive() }
+            } catch { overlay.show(.error, "Speech model failed to load", error.localizedDescription, hideAfter: 10) }
+        }
+    }
+    func applicationWillTerminate(_ n: Notification) { let a = agent!; listener.stop(); ollama.terminate(); Task.detached { await a.shutdown() }; usleep(100_000) }
+
+    func askForPermissions() {
+        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        startMonitor()
+    }
+    func startMonitor() { monitor.start() }
+
+    func buildMenu() {
+        let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        i.button?.image = NSImage(systemSymbolName: "hand.point.up.left.fill", accessibilityDescription: "Freehand")
+        let m = NSMenu()
+        func add(_ t: String, _ s: Selector?) { let x = NSMenuItem(title: t, action: s, keyEquivalent: ""); x.target = self; m.addItem(x) }
+        add("Start / end conversation  ⌃⌥Space", #selector(toggleLive)); add("Type a request  ⌃⌥T", #selector(typeRequest)); add("Stop  Esc", #selector(stopAction))
+        add("New conversation", #selector(newConversation)); m.addItem(.separator())
+        add("No Terra tokens used yet", nil); tokenItem = m.items.last
+        m.addItem(.separator()); add("Quit Freehand", #selector(quit))
+        i.menu = m; item = i
+    }
+    @objc func typeRequest() { overlay.ask { self.begin($0) } }
+    @objc func stopAction() { agent.stopFlag.set(); stop() }
+    @objc func newConversation() { Task { await agent.reset(); overlay.show(.done, "Started fresh", hideAfter: 2) } }
+    @objc func quit() { NSApp.terminate(nil) }
+
+    // MARK: Live conversation
+
+    /// ⌃⌥Space starts a conversation and ends it.
+    @objc func toggleLive() { live ? endLive("Conversation ended") : startLive() }
+
+    func startLive() {
+        guard !live else { return }
+        guard ready() else { return }
+        live = true; lastUseful = Date()
+        overlay.show(.busy, "Starting", "Loading the local models")
+        Task {
+            do {
+                try await ollama.ensure(gate)
+                _ = await gate.classify("open the window", doing: nil, assistantSaid: nil) // loads the model
+                try await transcriber.load()
+                guard live else { return }
+                if let f = ProcessInfo.processInfo.environment["FREEHAND_PLAY"] { // tests: a recording stands in for the microphone
+                    let s = try AudioFile.samples(URL(fileURLWithPath: f)); Task { try? await self.listener.replay(s) }
+                } else { try await listener.start() }
+                guard live else { listener.stop(); return }
+                overlay.resting = { [weak self] in self?.rest() }; rest()
+                idle = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { // never leave a forgotten microphone open
+                        if let self, Date().timeIntervalSince(self.lastUseful) > 600 { self.endLive("Stopped listening after 10 quiet minutes") }
+                    }
+                }
+            } catch { endLive(nil); overlay.show(.error, "Could not start listening", error.localizedDescription, hideAfter: 8) }
+        }
+    }
+    func endLive(_ why: String?) {
+        live = false; idle?.invalidate(); idle = nil; overlay.resting = nil; talk.reset()
+        listener.stop()
+        if let why { overlay.show(.done, why, "The microphone is off", hideAfter: 2) }
+    }
+    func rest() { if live, !busy { overlay.show(.listening, "Listening", "Just talk   ·   ⌃⌥Space to end") } }
+
+    func status() -> (doing: String?, said: String?) { (busy ? "\(request) (\(doing))" : nil, said) }
+
+    /// Speech, already understood on this Mac. Only .request and .chat go on to the paid model.
+    func cue(_ c: Cue) async {
+        guard live else { return }
+        switch c {
+        case .caption(let s):
+            if overlay.isConfirming { return }
+            overlay.show(busy ? .busy : .listening, s, busy ? "\(doing)   ·   Esc to stop" : "Listening")
+        case .request(let text, let whole, let first, let more):
+            lastUseful = Date(); log("request\(more ? " while still talking" : "")")
+            var t = text
+            if !first { t += "\n(Continues the same sentence. All of it: \"\(whole)\". Earlier parts are already with you.)" }
+            else if more { t += "\n(Heard so far; the user is still talking and may add to this.)" }
+            asked = whole.hasSuffix("?"); begin(t, shown: whole)
+        case .more(let s, let dictation):
+            lastUseful = Date(); pieces += 1; log("more\(dictation ? " dictation" : "")")
+            if overlay.isConfirming { tooEarly = true; overlay.answer(false) } // asked too soon: there is more to add first
+            begin(s + (dictation ? "\n(The user went on after a pause. Most likely this is more of the text they are dictating: type it word for word after what you typed, in the same place, with a space between. Do not retype anything. If sending was part of the request, send once the text is complete. If this is clearly a new command, do that instead; if it is clearly meant for someone else, ignore it.)"
+                                  : "\n(The same sentence goes on.)"), shown: s)
+        case .chat(let s):
+            lastUseful = Date(); asked = true; log("question")
+            begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If it is plainly text for the app they are using, such as a prompt for a coding agent in front, type it there instead.)", shown: s)
+        case .unfinished(let s): log("unfinished"); if !busy { overlay.show(.listening, s, "Go on…") }
+        case .ignored: log("ignored"); if busy { overlay.show(.busy, request, "\(doing)   ·   Esc to stop") } else { rest(); await desktop.screen.end() }
+        case .stop: lastUseful = Date(); if busy { agent.stopFlag.set(); stop() } else { rest() }
+        }
+    }
+
+    // MARK: Running
+
+    func ready() -> Bool {
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+            overlay.show(.error, "Freehand needs Screen Recording and Accessibility", "System Settings > Privacy & Security, then reopen Freehand", hideAfter: 10)
+            if oneShot != nil { log("missing permissions"); exit(2) }
+            return false
+        }
+        startMonitor()
+        guard monitor.isLive else { overlay.show(.error, "Can’t watch for Esc, so I won’t start", "Re-add Freehand under Accessibility", hideAfter: 8); if oneShot != nil { exit(2) }; return false }
+        return true
+    }
+    func begin(_ text: String, shown: String? = nil) {
+        guard ready() else { return }
+        if overlay.isConfirming { Task { await agent.submit(text) }; return } // passed on, but only the buttons can approve
+        if !busy { overlay.clearNote(); tokens = (0, 0, 0); t0 = Date(); doing = "thinking" }
+        request = shown ?? text; busy = true
+        overlay.show(.busy, request, "Thinking   ·   Esc to stop")
+        monitor.arm(true)
+        Task { await agent.submit(text) }
+    }
+    func stop() {
+        overlay.answer(false); monitor.arm(false)
+        Task { await agent.stop() }
+    }
+    func log(_ s: String) { if oneShot != nil { print(String(format: "%6.2fs  ", Date().timeIntervalSince(t0)) + s); fflush(stdout) } else { NSLog("Freehand: %@", s) } }
+
+    func handle(_ e: AgentEvent) {
+        var code: Int32?
+        switch e {
+        case .thinking: return
+        case .acting(let s): overlay.show(.busy, request, "\(s)   ·   Esc to stop"); doing = s; log("act: \(s)"); return
+        case .message: return // the last one arrives again with .done
+        case .tokens(let input, let cached, let output):
+            if ProcessInfo.processInfo.environment["FREEHAND_TRACE"] != nil { log("tokens in \(input) (cached \(cached)) out \(output)") }
+            tokens.all += input + output; tokens.fresh += input - cached + output; tokens.calls += 1; session += input + output
+            tokenItem?.title = "Terra: \(session.formatted()) tokens this session"; return
+        case .trace(let s): if ProcessInfo.processInfo.environment["FREEHAND_TRACE"] != nil { log(s) }; return
+        case .done(let s): overlay.show(.done, s.isEmpty ? "Done" : s, hideAfter: 3)
+            if asked || s.count > 60 { overlay.show(.done, "Done", hideAfter: 1.5); overlay.write(s) }
+            said = s; asked = false
+            log("done: \(oneShot == nil ? "" : s)"); log("terra: \(tokens.calls) calls, \(tokens.all) tokens, \(tokens.fresh) not cached"); code = 0
+        case .stopped: overlay.show(.error, "Stopped", "You have control", hideAfter: 2.5); log("stopped"); code = 3
+        case .failed(let s): overlay.show(.error, "Something went wrong", s, hideAfter: 8); log("failed: \(s)"); code = 1
+        }
+        busy = false; monitor.arm(false); overlay.restPointer(); talk.worked()
+        Task {
+            await desktop.screen.end()
+            if oneShot != nil, let code { await agent.shutdown(); exit(code) }
+        }
+    }
+    func confirm(_ reason: String) async -> Bool? {
+        if live { // never interrupt someone mid-sentence with a question
+            let before = pieces, limit = Date().addingTimeInterval(45) // a television must not hold it up for ever
+            while live, Date() < limit, !agent.stopFlag.isSet, talking || Date().timeIntervalSince(lastSpeech) < 2 { try? await Task.sleep(for: .milliseconds(50)) }
+            if agent.stopFlag.isSet { return false }
+            if pieces != before { log("not asked yet: still talking"); return nil }
+        }
+        tooEarly = false
+        log("confirm: \(reason)")
+        if ProcessInfo.processInfo.environment["FREEHAND_AUTO_DENY"] != nil { return false }
+        monitor.arm(false, escape: true) // moving the mouse to the buttons is not a takeover; Esc still stops
+        let yes = await overlay.confirm(reason)
+        monitor.arm(!agent.stopFlag.isSet)
+        if tooEarly { tooEarly = false; return nil }
+        return yes
+    }
+}
+
+struct Bridge: AgentUI, @unchecked Sendable {
+    let app: App
+    func show(_ event: AgentEvent) { DispatchQueue.main.async { app.handle(event) } }
+    func confirm(_ reason: String) async -> Bool? { await app.confirm(reason) }
+}
