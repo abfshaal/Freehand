@@ -104,10 +104,10 @@ Start the server with the settings we tested:
 build/bin/llama-server --alias inkling-2-mini --host 127.0.0.1 --port 8960 \
   -m models/Inkling-2-Mini-NVFP4.gguf --mmproj models/mmproj-Inkling-2-Mini-BF16.gguf \
   -md models/dspark-Inkling-2-Mini-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 4 \
-  -c 32768 -ngl 999 -fa on --jinja --parallel 1
+  -c 32768 --image-max-tokens 4096 -ngl 999 -fa on --jinja --parallel 1
 ```
 
-Keep `inkling` in the alias: Freehand picks the model's settings by name. If the drafter does not load, leave out the `-md` line. Freehand works without it, but replies are slower.
+Do not leave out `--image-max-tokens 4096`. Without it the server shrinks large screenshots, and clicks land beside their targets. Keep `inkling` in the alias: Freehand picks the model's settings by name. If the drafter does not load, leave out the `-md` line. Freehand works without it, but replies are slower.
 
 ### 3. Connect Freehand
 
@@ -133,6 +133,7 @@ Freehand works with OpenAI-compatible servers that support images and tool calls
 |---|---|
 | `FREEHAND_LOCAL_URL` | Use this server instead of Codex |
 | `FREEHAND_LOCAL_COORDS` | `pixels`, or anything else for 0-1000 |
+| `FREEHAND_WIDTH` | Widest screenshot to send, in pixels. Normally 2560 for a local server and 1440 for Codex. Smaller is faster, but small targets are missed |
 | `FREEHAND_LOCAL_BODY` | JSON merged into each request |
 | `FREEHAND_MODEL`, `FREEHAND_EFFORT` | Model and reasoning effort for Codex |
 | `FREEHAND_CODEX` | Path to the Codex CLI |
