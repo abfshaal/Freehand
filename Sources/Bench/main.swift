@@ -15,7 +15,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -4000, y: -4000), size: Self.size), styleMask: .borderless, backing: .buffered, defer: false)
         super.init(); web.navigationDelegate = self; window.contentView = web; window.orderBack(nil)
     }
-    func load() async { await withCheckedContinuation { c in loaded = c; web.loadFileURL(Bundle.module.url(forResource: "sim", withExtension: "html")!, allowingReadAccessTo: Bundle.module.bundleURL) } }
+    func load() async { await withCheckedContinuation { c in loaded = c; web.loadFileURL(Bundle.module.url(forResource: "sim", withExtension: "html")!, allowingReadAccessTo: Bundle.module.bundleURL) }; await addExtraTasks() }
     func webView(_ w: WKWebView, didFinish n: WKNavigation!) { loaded?.resume(); loaded = nil }
     @discardableResult func js(_ s: String) async -> Any? { do { return try await web.evaluateJavaScript(s) } catch { print("JS error in \(s.prefix(90)): \(error)"); return nil } }
     func call(_ f: String, _ a: Any...) async -> String { await js("sim.\(f)(\(a.map(lit).joined(separator: ",")))") as? String ?? "" }

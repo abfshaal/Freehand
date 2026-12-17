@@ -233,7 +233,7 @@ public actor Agent {
                 if let x = num("x"), let y = num("y"), let w = num("width"), let h = num("height"), w > 4, h > 4 { region = CGRect(x: x, y: y, width: w, height: h) }
                 return Self.result(region == nil ? "Current screen" : "Zoomed region", image: try await desktop.screenshot(region: region))
             case "read_ui":
-                ui.show(.acting("reading controls"))
+                if args["quiet"] == nil { ui.show(.acting("reading controls")) }
                 return Self.result(await desktop.readUI(query: args["query"] as? String))
             case "act":
                 // Parse everything first, so a malformed batch runs nothing.
