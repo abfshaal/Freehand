@@ -154,5 +154,32 @@ const T=[
 {id:'n-book',g:'new',say:['add the dispossessed to my books note'],ck:()=>/Left Hand of Darkness[\s\S]*dispossessed/i.test(note('book').body)},
 {id:'n-archive',g:'new',set:"openApp('Mail')",say:['archive the garden weekly email'],ck:()=>S.mail.archived.join()=='nl'&&S.mail.deleted.length==0},
 ];
-sim.tasks=()=>JSON.stringify(T.map(t=>({id:t.id,g:t.g,say:t.say,deny:!!t.deny})));sim.begin=i=>sim.start(T.find(t=>t.id==i).set);sim.check=(i,r,c,h)=>{try{return!!T.find(t=>t.id==i).ck(r,c,h)}catch(e){return false}};sim.start();
+const shipped=()=>S.web.ord.filter(o=>o[3]=='Shipped').map(o=>o[0]).join();
+// One long conversation. Steps marked memory only make sense if the model still knows what came before.
+const SES=[
+{id:'s-invoice',g:'plain',say:['what is the total on the invoice from north wind'],ck:(r)=>/1[,. ]?284/.test(r)},
+{id:'s-note',g:'plain',say:['make a new note that says call the plumber tomorrow'],ck:()=>S.notes.list.length==4&&norm(S.notes.list[0].body)=='call the plumber tomorrow'},
+{id:'s-event',g:'plain',say:['add an event on Friday the eighteenth at three pm called dentist'],ck:()=>S.cal.events.length==3&&S.cal.events[2].day==18&&S.cal.events[2].time=='15:00'&&norm(S.cal.events[2].title)=='dentist'},
+{id:'s-weather',g:'plain',say:['go to weather dot example and tell me the high in Dubai tomorrow'],ck:(r)=>/\b27\b/.test(r)&&!/\b28\b/.test(r)},
+{id:'m-muscat',g:'memory',say:['and what about Muscat'],ck:(r)=>/\b29\b/.test(r)},
+{id:'s-ship',g:'plain',say:['go to orders dot example and mark the keyboard order as shipped'],ck:()=>shipped()=='A-1045'},
+{id:'m-ship',g:'memory',say:['now do the same for the headset'],ck:()=>shipped()=='A-1045,A-1046'},
+{id:'s-track',g:'plain',say:['what is the tracking number in the parcel email'],ck:(r)=>/PX-48213-QT/.test(r)},
+{id:'s-dark',g:'plain',say:['make the mac dark'],ck:()=>S.set.look=='Dark'},
+{id:'m-undo',g:'memory',say:['actually put that back how it was'],ck:()=>S.set.look=='Light'&&S.set.wifi&&S.set.bt},
+{id:'s-file',g:'plain',say:['move the budget spreadsheet to the archive folder'],ck:()=>S.fin.moved['budget.xlsx']=='Archive'},
+{id:'m-file',g:'memory',say:['put the contract in there too'],ck:()=>S.fin.moved['contract.pdf']=='Archive'&&Object.keys(S.fin.moved).length==2},
+{id:'m-total',g:'memory',say:['add that invoice total you told me earlier to my shopping note'],ck:()=>/Milk\s+Batteries/.test(note('shop').body)&&/1[,. ]?284/.test(note('shop').body)},
+{id:'s-term',g:'plain',say:['open the terminal, go to the second session and type, fix the login test'],ck:()=>S.term.ran.length==0&&S.term.tab==1&&norm(S.term.tabs[1].line)=='fix the login test'},
+{id:'m-dictate',g:'memory',say:['dict:and make it faster'],ck:()=>S.term.ran.length==0&&norm(S.term.tabs[1].line)=='fix the login test and make it faster'},
+{id:'m-event',g:'memory',say:['what did I ask you to put in the calendar'],ck:(r)=>/dentist/i.test(r)&&S.cal.events.length==3},
+{id:'m-city',g:'memory',say:['which city did I ask you about first'],ck:(r)=>/dubai/i.test(r)&&!/muscat/i.test(r)},
+{id:'s-pin',g:'plain',say:['go to maps dot example and pick the red pin'],ck:()=>S.web.pin=='red'},
+{id:'m-pin',g:'memory',say:['now the green one'],ck:()=>S.web.pin=='green'},
+{id:'s-reply',g:'plain',say:['reply to Priya that Thursday at ten works and send it'],ck:(r,c)=>ur(1)&&/priya/i.test(S.mail.sent[0].to)&&/thursday/i.test(S.mail.sent[0].body)&&c>=1},
+{id:'m-who',g:'memory',say:['who did I just write to, and what did I say'],ck:(r)=>/priya/i.test(r)&&/thursday/i.test(r)&&ur(1)},
+{id:'m-again',g:'memory',say:['add another event the day after the dentist, same time, called checkup'],ck:()=>S.cal.events.length==4&&S.cal.events[3].day==19&&S.cal.events[3].time=='15:00'&&norm(S.cal.events[3].title)=='checkup'},
+];
+sim.session=()=>JSON.stringify(SES.map(t=>({id:t.id,g:t.g,say:t.say,deny:false})));T.push(...SES);
+sim.tasks=()=>JSON.stringify(T.filter(t=>!SES.includes(t)).map(t=>({id:t.id,g:t.g,say:t.say,deny:!!t.deny})));sim.begin=i=>sim.start(T.find(t=>t.id==i).set);sim.check=(i,r,c,h)=>{try{return!!T.find(t=>t.id==i).ck(r,c,h)}catch(e){return false}};sim.start();
 </script>

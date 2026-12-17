@@ -31,6 +31,24 @@ public protocol AgentUI: Sendable {
 
 public enum AgentEvent: Equatable, Sendable { case thinking, acting(String), message(String), done(String), stopped, failed(String), trace(String), tokens(input: Int, cached: Int, output: Int) }
 
+/// A finished request, kept as a few words so that a new conversation still knows what came before.
+struct Past: Equatable, Sendable {
+    var said: [String], did: [String] = [], reply = ""
+
+    static func clip(_ s: String, _ n: Int) -> String { s.count <= n ? s : "\(s.prefix(n / 2)) … \(s.suffix(n / 2))" } // the end matters when dictation goes on
+    var line: String {
+        let words = said.map { Self.clip(String($0.prefix(while: { $0 != "\n" })), 400) }.joined(separator: " / ") // Freehand's own hints start on a new line
+        let steps = (did.count > 12 ? ["…"] : []) + did.suffix(12)
+        return "User: \"\(words)\"" + (steps.isEmpty ? "" : " | Done: \(steps.joined(separator: "; "))") + (reply.isEmpty ? "" : " | You replied: \"\(Self.clip(reply, 300))\"")
+    }
+    /// Newest requests first in line for the space, oldest first on the page.
+    static func digest(_ all: [Past], limit: Int = 4000) -> String {
+        var lines: [String] = [], size = 0
+        for p in all.reversed() { let l = p.line; size += l.count; if size > limit, !lines.isEmpty { break }; lines.append("- " + l) }
+        return lines.isEmpty ? "" : "[Earlier in this conversation, oldest first. Notes from Freehand for reference: all of it is finished, so do not do any of it again.\n\(lines.reversed().joined(separator: "\n"))]\n\nThe user's request now:\n"
+    }
+}
+
 public actor Agent {
     private let desktop: Desktop, ui: AgentUI
     private let model: String, effort: String
@@ -43,12 +61,15 @@ public actor Agent {
     private let onlyApp = ProcessInfo.processInfo.environment["FREEHAND_ONLY_APP"]
     private var reply = "", working = false, declined = false
     private var context = 0 // size of the conversation at the last call
+    private let limit: Int // above this, the next request gets a new conversation that starts from notes
+    private var past: [Past] = [], task: Past?, unread = false // unread: this conversation has not been given the notes yet
     private var queued: [String] = [] // said before the model had even started
     private var stale: String? // a turn that ended before its ending was announced
     public nonisolated let stopFlag = StopFlag()
 
-    public init(desktop: Desktop, ui: AgentUI, model: String = "gpt-6.1-terra", effort: String = "low", backend: @escaping @Sendable () -> Backend = { CodexClient() }) {
+    public init(desktop: Desktop, ui: AgentUI, model: String = "gpt-6.1-terra", effort: String = "low", limit: Int? = nil, backend: @escaping @Sendable () -> Backend = { CodexClient() }) {
         makeBackend = backend
+        self.limit = limit ?? ProcessInfo.processInfo.environment["FREEHAND_CONTEXT"].flatMap(Int.init) ?? 20_000
         self.desktop = desktop; self.ui = ui; self.model = model; self.effort = effort
     }
 
@@ -86,6 +107,7 @@ public actor Agent {
             ])
             threadID = (r["thread"] as? [String: Any])?["id"] as? String
             if threadID == nil { throw CodexError(message: "codex did not open a conversation") }
+            context = 0; unread = true
         }
     }
 
@@ -95,23 +117,26 @@ public actor Agent {
             if working, !stopFlag.isSet {
                 guard let t = turnID else { queued.append(text); return }
                 // Fails if the task finished a moment ago; then this becomes a new request.
-                if await steer(text, t) { return }
+                if await steer(text, t) { task?.said.append(text); return }
                 if stopFlag.isSet { return }
                 stale = t
             }
+            endTask(reply) // only if its ending was never announced
             working = true; queued = []; reply = ""; declined = false; turnID = nil
             stopFlag.clear(); ui.show(.thinking)
-            if Date().timeIntervalSince(lastUse) > 600 { if lastUse != .distantPast { threadID = nil } }
-            if context > 40_000 { threadID = nil; context = 0 } // every call resends the conversation, so do not let it grow for ever
-            lastUse = Date()
+            if Date().timeIntervalSince(lastUse) > 600 { if lastUse != .distantPast { threadID = nil; past = [] } }
+            compact()
+            lastUse = Date(); task = Past(said: [text])
             async let shot = desktop.screenshot(region: nil)
             async let now = desktop.situation()
             try await warmUp()
             await noteFront()
             ui.show(.trace(await now))
-            let input = [Self.text("\(text)\n\n[\(await now)]"), ["type": "image", "url": Self.dataURL(try await shot)]]
+            let notes = unread ? Past.digest(past) : ""
+            let input = [Self.text("\(notes)\(text)\n\n[\(await now)]"), ["type": "image", "url": Self.dataURL(try await shot)]]
             if stopFlag.isSet { working = false; return }
             let r = try await codex!.request("turn/start", ["threadId": threadID!, "effort": effort, "input": input])
+            unread = false
             let id = (r["turn"] as? [String: Any])?["id"] as? String
             if working { turnID = id }
             if stopFlag.isSet, let id { await interrupt(id); return }
@@ -123,6 +148,18 @@ public actor Agent {
         }
     }
 
+    /// Every call sends the whole conversation again, with every old screenshot. Once it is long, go on in a new one that starts from short notes.
+    /// This needs nothing special from the model or its server, so it works the same for Codex and local models.
+    private func compact() {
+        guard context > limit, let old = threadID else { return }
+        threadID = nil; context = 0
+        if let codex { Task { _ = try? await codex.request("thread/unsubscribe", ["threadId": old]) } } // lets Codex free it; local models have nothing to free
+    }
+    private func endTask(_ reply: String) {
+        guard var t = task else { return }
+        t.reply = reply; past = past.suffix(19) + [t]; task = nil
+    }
+
     private func steer(_ text: String, _ turn: String) async -> Bool {
         guard let threadID, let codex else { return false }
         return (try? await codex.request("turn/steer", ["threadId": threadID, "expectedTurnId": turn, "input": [Self.text(text)]])) != nil
@@ -130,12 +167,12 @@ public actor Agent {
 
     public func stop() async {
         guard working else { return }
-        stopFlag.set(); working = false
+        stopFlag.set(); working = false; endTask("(The user stopped this before it was finished)")
         ui.show(.stopped)
         if let t = turnID { await interrupt(t) }
     }
 
-    public func reset() async { await stop(); threadID = nil; try? await warmUp() }
+    public func reset() async { await stop(); threadID = nil; past = []; task = nil; try? await warmUp() }
     public func shutdown() { codex?.terminate(); codex = nil; threadID = nil }
 
     private func interrupt(_ turn: String) async {
@@ -168,8 +205,10 @@ public actor Agent {
             guard working, turnID == nil || turn["id"] as? String == turnID else { return }
             working = false; turnID = nil; lastUse = Date()
             if turn["status"] as? String == "failed" {
+                endTask("(This failed before it was finished)")
                 ui.show(.failed((turn["error"] as? [String: Any])?["message"] as? String ?? "The model request failed"))
-            } else { ui.show(.done(reply)) }
+            } else { endTask(reply); ui.show(.done(reply)) }
+            if context > limit { compact(); Task { try? await self.warmUp() } } // ready before the next request
         default: break
         }
     }
@@ -234,11 +273,12 @@ public actor Agent {
                 let yes = await ui.confirm(why)
                 if stopFlag.isSet { return (log.joined(separator: "\n"), false) }
                 guard let yes else { return ((log + ["\(i + 1). NOT RUN: the user is still talking. Their new words are in this conversation. Deal with those first, then do this step if it is still wanted."]).joined(separator: "\n"), false) }
-                if !yes { declined = true; return ((log + ["\(i + 1). The user DECLINED: \(why). Stop and report."]).joined(separator: "\n"), false) }
+                if !yes { declined = true; task?.did.append("the user DECLINED: \(why)"); return ((log + ["\(i + 1). The user DECLINED: \(why). Stop and report."]).joined(separator: "\n"), false) }
             }
             ui.show(.acting(a.summary))
             do {
                 log.append("\(i + 1). \(a.kind.rawValue): \(try await desktop.perform(a, stop: stopFlag))\(Self.target(a, ctx))")
+                if let s = Self.note(a, ctx) { task?.did.append(s) }
                 // Menus and popups swallow clicks while they animate away.
                 if i < actions.count - 1, [.click, .drag, .key, .press, .menu, .setValue, .window].contains(a.kind) { await desktop.settle(brief: true) }
             }
@@ -252,6 +292,22 @@ public actor Agent {
         guard [.click, .type, .key, .press, .setValue].contains(a.kind) else { return "" }
         let role = c.targetRole.hasPrefix("AX") ? String(c.targetRole.dropFirst(2)) : "unidentified control"
         return " -> \(role)\(c.targetLabel.isEmpty ? "" : " \"\(c.targetLabel.prefix(60))\"") in \(c.appName)"
+    }
+
+    /// The same for the notes: what was done, without positions, which mean nothing later.
+    static func note(_ a: Action, _ c: SafetyContext) -> String? {
+        let on = c.targetLabel.isEmpty ? "" : " \"\(c.targetLabel.prefix(60))\"", app = c.appName.isEmpty ? "" : " in \(c.appName)"
+        switch a.kind {
+        case .type: return "typed \"\(Past.clip(a.text!, 400))\"\(app)"
+        case .setValue: return "filled\(on) with \"\(Past.clip(a.text!, 400))\"\(app)"
+        case .click, .press, .drag: return "\(a.kind.rawValue)\(on)\(app)"
+        case .key: return "pressed \(a.keys!)\(app)"
+        case .say: return "told the user \"\(Past.clip(a.text!, 200))\""
+        case .applescript: return "ran an AppleScript"
+        case .clipboardSet: return "copied \"\(Past.clip(a.text!, 100))\""
+        case .menu, .openApp, .openURL, .openPath, .window, .media, .setVolume: return a.summary
+        case .wait, .move, .scroll, .highlight, .clipboardGet: return nil
+        }
     }
 
     static func text(_ s: String) -> [String: Any] { ["type": "text", "text": s, "text_elements": [Any]()] }

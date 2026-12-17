@@ -137,6 +137,7 @@ Freehand works with OpenAI-compatible servers that support images and tool calls
 | `FREEHAND_LOCAL_BODY` | JSON merged into each request |
 | `FREEHAND_MODEL`, `FREEHAND_EFFORT` | Model and reasoning effort for Codex |
 | `FREEHAND_CODEX` | Path to the Codex CLI |
+| `FREEHAND_CONTEXT` | Size in tokens above which the next request starts a new conversation from short notes about the earlier ones (default 20000) |
 
 ## Model tests
 
@@ -207,7 +208,7 @@ We only tested Parakeet Ultra, and did not compare it with Whisper or others. It
 swift run Bench --name my-model --url http://127.0.0.1:8960/v1 --reps 3 --out results.jsonl
 ```
 
-Without `--url` it uses Codex.
+Without `--url` it uses Codex. Add `--session` for one long conversation of 22 requests that lean on each other, and `--limit` to set `FREEHAND_CONTEXT` for the run.
 
 ## Development
 
