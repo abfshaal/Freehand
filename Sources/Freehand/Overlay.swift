@@ -13,28 +13,31 @@ private struct Pill: View {
     @ObservedObject var s: OverlayState
     var color: Color { switch s.mode { case .listening: .red; case .busy: .blue; case .done: .green; case .error: .orange; case .idle: .gray } }
     var body: some View {
-        HStack(spacing: 12) {
-            Circle().fill(color).frame(width: 12, height: 12).scaleEffect(s.mode == .listening ? 1 + CGFloat(s.level) : 1).animation(.easeOut(duration: 0.08), value: s.level)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(s.title).font(.system(size: 14, weight: .semibold)).lineLimit(3)
-                if !s.detail.isEmpty { Text(s.detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
+        HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 8, height: 8).scaleEffect(s.mode == .listening ? 1 + CGFloat(s.level) : 1).animation(.easeOut(duration: 0.08), value: s.level)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(s.title).font(.system(size: 12, weight: .semibold)).lineLimit(2)
+                if !s.detail.isEmpty { Text(s.detail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
             }
         }
-        .padding(.horizontal, 18).padding(.vertical, 12).frame(maxWidth: 560)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.15)))
-        .frame(width: 600, height: 110, alignment: .bottom)
+        .padding(.horizontal, 12).padding(.vertical, 6).frame(maxWidth: 380)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.15)))
+        .frame(width: 400, height: 64, alignment: .top)
     }
 }
 
 private struct ConfirmView: View {
-    let reason: String, answer: (Bool) -> Void
+    let reason: String, say: String?, answer: (Bool) -> Void
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Freehand needs your OK").font(.headline)
-            ScrollView { Text(reason).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 160).fixedSize(horizontal: false, vertical: true)
-            HStack { Spacer(); Button("Don’t allow") { answer(false) }; Button("Allow once  ⌃⌥Y") { answer(true) }.buttonStyle(.borderedProminent) }
-        }.padding(20).frame(width: 420).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView { Text(reason).font(.system(size: 12, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 90).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                if let say { Text("Say “\(say)” or “no”").font(.system(size: 11)).foregroundStyle(.secondary) }
+                Spacer(); Button("Don’t allow") { answer(false) }; Button("Allow  ⌃⌥Y") { answer(true) }.buttonStyle(.borderedProminent)
+            }.controlSize(.small)
+        }.padding(12).frame(width: 340).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.15)))
     }
 }
 
@@ -120,6 +123,10 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
         guard let f = NSScreen.screens.first?.visibleFrame else { return }
         p.setFrameOrigin(CGPoint(x: f.midX - p.frame.width / 2, y: f.minY + bottom))
     }
+    private static func placeAtTop(_ p: NSPanel) {
+        guard let f = NSScreen.screens.first?.visibleFrame else { return }
+        p.setFrameOrigin(CGPoint(x: f.midX - p.frame.width / 2, y: f.maxY - p.frame.height - 6))
+    }
 
     init() {
         pill = Self.panel(Pill(s: state)); pill.ignoresMouseEvents = true // the agent clicks straight through it
@@ -171,7 +178,7 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
     func show(_ m: OverlayState.Mode, _ title: String, _ detail: String = "", hideAfter: Double? = nil) {
         hide?.cancel()
         state.mode = m; state.title = title; state.detail = detail
-        Self.place(pill, bottom: 24); pill.orderFrontRegardless()
+        Self.placeAtTop(pill); if !isConfirming { pill.orderFrontRegardless() } // a question takes its place
         if let t = hideAfter {
             let w = DispatchWorkItem { [weak self] in
                 if let r = self?.resting { r() } else { self?.pill.orderOut(nil); self?.state.mode = .idle }
@@ -197,19 +204,21 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
         clear = w; DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
     }
 
-    func confirm(_ reason: String) async -> Bool {
+    func confirm(_ reason: String, say: String?) async -> Bool {
         answer(false)
         return await withCheckedContinuation { c in
             pending = { c.resume(returning: $0) }
-            let p = Self.panel(ConfirmView(reason: reason) { [weak self] in self?.answer($0) })
-            confirmPanel = p; Self.place(p, bottom: 150); p.orderFrontRegardless()
+            let p = Self.panel(ConfirmView(reason: reason, say: say) { [weak self] in self?.answer($0) })
+            confirmPanel = p; Self.placeAtTop(p); pill.orderOut(nil); p.orderFrontRegardless()
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak p] in if let p, self?.confirmPanel === p { self?.answer(false) } }
         }
     }
     var isConfirming: Bool { pending != nil }
     func answer(_ yes: Bool) {
         confirmPanel?.orderOut(nil); confirmPanel = nil
-        let p = pending; pending = nil; p?(yes)
+        let p = pending; pending = nil
+        if p != nil, state.mode != .idle { pill.orderFrontRegardless() }
+        p?(yes)
     }
 
     func ask(_ done: @escaping (String) -> Void) {

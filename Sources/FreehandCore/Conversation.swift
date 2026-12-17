@@ -7,6 +7,8 @@ public enum Cue: Equatable, Sendable {
     /// More of what was already under way, after a pause or in one very long breath.
     case more(String, dictation: Bool)
     case chat(String), unfinished(String), ignored, stop
+    /// The user said yes or no to the question on screen.
+    case answer(Bool)
 }
 
 /// Follows speech while it is being spoken and hands over each request as soon as it is clear, without waiting for a pause.
@@ -14,6 +16,8 @@ public enum Cue: Equatable, Sendable {
 public final class Conversation: @unchecked Sendable {
     public var onCue: ((Cue) async -> Void)?
     public var status: () async -> (doing: String?, said: String?) = { (nil, nil) }
+    /// The question waiting for an OK on screen, if it was already there when this phrase began.
+    public var question: () async -> String? = { nil }
     private let transcribe: ([Float]) async -> String, classify: (String, String?, String?, Bool) async -> Heard
     private let lock = NSLock()
     private var pending = 0, chain: Task<Void, Never>?
@@ -56,6 +60,10 @@ public final class Conversation: @unchecked Sendable {
             defer { next(); openUntil = now.addingTimeInterval(Self.window) }
             glued = false
             guard !words.isEmpty else { return }
+            if !cut, !wasGlued, let q = await question(), let yes = Gate.reply(text, to: q) {
+                carry.clear(); if yes { dictating = false }
+                return await emit(.answer(yes))
+            }
             if goesOn {
                 switch Gate.rule(text, working: s.doing != nil, asked: false) {
                 case .stop: dictating = false; return await emit(.stop)
@@ -91,6 +99,7 @@ public final class Conversation: @unchecked Sendable {
         guard !words.isEmpty else { return }
         await emit(.caption(text))
         if s.doing != nil, !halted, sent == 0, Gate.rule(text, working: true, asked: false) == .stop { halted = true; return await emit(.stop) }
+        if let q = await question(), Gate.reply(text, to: q) != nil { return } // "send" may become "send it to Sam": decided at the pause
         if goesOn { return } // already known to be wanted; it goes as one piece at the pause
         // Only words that two passes in a row agree on: the newest word is often cut in half.
         var stable = 0

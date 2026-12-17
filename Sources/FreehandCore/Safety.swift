@@ -65,7 +65,7 @@ public enum Safety {
             if ["return", "space"].contains(k.name), c.targetRole == "AXButton", isConsequential(c.targetLabel) { return .confirm(describe(a, c)) }
         case .type, .setValue:
             if (a.text ?? "").contains(where: \.isNewline) {
-                if terminals.contains(c.bundleID) { return .confirm("Run this in \(c.appName)?\n\(a.text!.prefix(300))") }
+                if terminals.contains(c.bundleID) { return .confirm("Run this command in \(c.appName)?\n\(a.text!.prefix(300))") }
                 if chats.contains(c.bundleID) { return .confirm("Send this in \(c.appName)?\n\(a.text!.prefix(300))") }
             }
         case .openURL:

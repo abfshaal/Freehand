@@ -10,6 +10,7 @@ import FreehandMac
     var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
     var live = false, busy = false, idle: Timer?, lastUseful = Date()
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
+    var phraseBegan = Date.distantPast, question: (text: String, shown: Date)?
     var said = "", asked = false, tokens = (all: 0, fresh: 0, calls: 0), session = 0, tokenItem: NSMenuItem?
 
     init(oneShot: String?) { self.oneShot = oneShot }
@@ -29,10 +30,11 @@ import FreehandMac
         listener.onLevel = { l in DispatchQueue.main.async { self.overlay.state.level = l } }
         let talk = self.talk
         talk.status = { [weak self] in await self?.status() ?? (nil, nil) }
+        talk.question = { [weak self] in await self?.openQuestion() }
         talk.onCue = { [weak self] c in await self?.cue(c) }
         listener.onPartial = { talk.feed($0, final: false) }
         listener.onPhrase = { talk.feed($0, final: true, cut: $1) }
-        listener.onSpeech = { on in DispatchQueue.main.async { self.talking = on; self.lastSpeech = Date() }; if on { Task { if await self.live { try? await self.desktop.screen.begin() } } } } // capture is ready before the sentence ends
+        listener.onSpeech = { on in DispatchQueue.main.async { self.talking = on; self.lastSpeech = Date(); if on { self.phraseBegan = Date() } }; if on { Task { if await self.live { try? await self.desktop.screen.begin() } } } } // capture is ready before the sentence ends
         let flag = agent.stopFlag
         monitor.onTakeover = { why in
             flag.set() // halts input immediately, before anything else is scheduled
@@ -137,6 +139,9 @@ import FreehandMac
 
     func status() -> (doing: String?, said: String?) { (busy ? "\(request) (\(doing))" : nil, said) }
 
+    /// Words that began before the question appeared cannot be an answer to it.
+    func openQuestion() -> String? { live && overlay.isConfirming ? question.flatMap { phraseBegan > $0.shown ? $0.text : nil } : nil }
+
     /// Speech, already understood on this Mac. Only .request and .chat go on to the paid model.
     func cue(_ c: Cue) async {
         guard live else { return }
@@ -158,6 +163,7 @@ import FreehandMac
         case .chat(let s):
             lastUseful = Date(); asked = true; log("question")
             begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If it is plainly text for the app they are using, such as a prompt for a coding agent in front, type it there instead.)", shown: s)
+        case .answer(let yes): lastUseful = Date(); log(yes ? "approved by voice" : "declined by voice"); overlay.answer(yes)
         case .unfinished(let s): log("unfinished"); if !busy { overlay.show(.listening, s, "Go on…") }
         case .ignored: log("ignored"); if busy { overlay.show(.busy, request, "\(doing)   ·   Esc to stop") } else { rest(); await desktop.screen.end() }
         case .stop: lastUseful = Date(); if busy { agent.stopFlag.set(); stop() } else { rest() }
@@ -178,7 +184,7 @@ import FreehandMac
     }
     func begin(_ text: String, shown: String? = nil) {
         guard ready() else { return }
-        if overlay.isConfirming { Task { await agent.submit(text) }; return } // passed on, but only the buttons can approve
+        if overlay.isConfirming { Task { await agent.submit(text) }; return } // passed on; approving takes a clear yes (Gate.reply), ⌃⌥Y or the button
         if !busy { overlay.clearNote(); tokens = (0, 0, 0); t0 = Date(); doing = "thinking" }
         request = shown ?? text; busy = true
         overlay.show(.busy, request, "Thinking   ·   Esc to stop")
@@ -226,7 +232,9 @@ import FreehandMac
         log("confirm\(oneShot == nil ? "" : ": \(reason)")") // the system log must not hold what is on the screen
         if ProcessInfo.processInfo.environment["FREEHAND_AUTO_DENY"] != nil { return false }
         monitor.arm(false, escape: true) // moving the mouse to the buttons is not a takeover; Esc still stops
-        let yes = await overlay.confirm(reason)
+        question = (reason, Date())
+        let yes = await overlay.confirm(reason, say: live ? Gate.suggestion(for: reason) : nil)
+        question = nil
         monitor.arm(!agent.stopFlag.isSet)
         if tooEarly { tooEarly = false; return nil }
         return yes
