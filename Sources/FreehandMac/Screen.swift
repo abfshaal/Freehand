@@ -7,9 +7,18 @@ import ScreenCaptureKit
 public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let lock = NSLock(), queue = DispatchQueue(label: "screen"), ci = CIContext()
     private var stream: SCStream?, latest: CVPixelBuffer?, lastChange = Date.distantPast
-    public static let modelWidth: CGFloat = 1440
+    /// Widest screenshot to send. Codex gets 1440 to save tokens. An open model needs about one pixel per screen point:
+    /// on a 2560-wide display, Inkling hit 52 of 72 small browser targets at 1440, and all 72 at 2560.
+    public static let modelWidth: CGFloat = {
+        let env = ProcessInfo.processInfo.environment
+        if let w = env["FREEHAND_WIDTH"].flatMap(Double.init), w >= 640 { return w }
+        return env["FREEHAND_LOCAL_URL"] == nil ? 1440 : 2560
+    }()
 
-    public var map: ScreenMap { ScreenMap.fit(display: CGDisplayBounds(CGMainDisplayID()), maxWidth: Self.modelWidth) }
+    /// Inkling sees in blocks of 40 pixels. With part of a block left over at the edge, its clicks land half a block or a whole one to the side.
+    private static let grid: CGFloat = ProcessInfo.processInfo.environment["FREEHAND_LOCAL_URL"] == nil ? 1 : 40
+
+    public var map: ScreenMap { ScreenMap.fit(display: CGDisplayBounds(CGMainDisplayID()), maxWidth: Self.modelWidth, grid: Self.grid) }
 
     public func begin() async throws {
         if lock.withLock({ stream != nil }) { return }
@@ -74,9 +83,10 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             guard !r.isEmpty else { throw CodexError(message: "That region is off screen") }
             img = img.cropped(to: r).transformed(by: CGAffineTransform(translationX: -r.minX, y: -r.minY))
         }
-        let target = region == nil ? m.image.width : min(img.extent.width, Self.modelWidth)
-        let k = target / img.extent.width
-        if k < 1 { img = img.applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": k, "inputAspectRatio": 1.0]) }
+        let size = region == nil ? m.image : ScreenMap.fit(display: img.extent, maxWidth: 1440, grid: Self.grid).image
+        let kx = size.width / img.extent.width, ky = size.height / img.extent.height
+        if kx != 1 || ky != 1 { img = img.applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": ky, "inputAspectRatio": kx / ky]) }
+        img = img.cropped(to: CGRect(origin: .zero, size: size)) // rounding can add a row
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         guard let d = ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [quality: 0.72]) else { throw CodexError(message: "Could not encode the screen") }
         return d

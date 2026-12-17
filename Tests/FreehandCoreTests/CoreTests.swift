@@ -39,6 +39,13 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try Action.parse(["type": "menu", "path": ["File"]]))
         XCTAssertEqual(act(["type": "click", "x": 1, "y": 2, "count": 9]).count, 3)
     }
+    func testPictureFillsWholeBlocks() {
+        for (w, h, iw, ih) in [(1728.0, 1117.0, 1720.0, 1120.0), (2560, 1440, 2560, 1440), (3840, 2160, 2560, 1440)] {
+            let m = ScreenMap.fit(display: CGRect(x: 0, y: 0, width: w, height: h), maxWidth: 2560, grid: 40)
+            XCTAssertEqual(m.image, CGSize(width: iw, height: ih))
+            let p = m.toScreen(iw / 2, ih / 2); XCTAssertEqual(p.x, w / 2, accuracy: 0.01); XCTAssertEqual(p.y, h / 2, accuracy: 0.01)
+        }
+    }
     func testScreenMapping() {
         let m = ScreenMap.fit(display: CGRect(x: 100, y: 0, width: 1728, height: 1117), maxWidth: 1440)
         XCTAssertEqual(m.image, CGSize(width: 1440, height: 931))

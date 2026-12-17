@@ -10,7 +10,7 @@ public struct LocalProfile: Sendable {
     public static func named(_ model: String) -> LocalProfile {
         var p = LocalProfile(); let m = model.lowercased(), env = ProcessInfo.processInfo.environment
         if m.contains("holo") { p.keep = 2; p.limit = 3 }
-        if m.contains("inkling") { p.pixels = true; p.body = #"{"tool_choice":"auto","chat_template_kwargs":{"reasoning_effort":"none"}}"# }
+        if m.contains("inkling") { p.pixels = true; p.limit = 6; p.body = #"{"tool_choice":"auto","chat_template_kwargs":{"reasoning_effort":"none"}}"# }
         if let c = env["FREEHAND_LOCAL_COORDS"] { p.pixels = c == "pixels" }
         if let b = env["FREEHAND_LOCAL_BODY"] { p.body = b }
         return p

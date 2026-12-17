@@ -6,9 +6,11 @@ public struct ScreenMap: Equatable, Sendable {
     public var image: CGSize        // pixels sent to the model
     public init(display: CGRect, image: CGSize) { self.display = display; self.image = image }
 
-    public static func fit(display: CGRect, maxWidth: CGFloat) -> ScreenMap {
+    /// grid: make both sides a multiple of this. The picture is stretched by a percent or so, which toScreen undoes.
+    public static func fit(display: CGRect, maxWidth: CGFloat, grid: CGFloat = 1) -> ScreenMap {
         let k = min(1, maxWidth / display.width)
-        return ScreenMap(display: display, image: CGSize(width: (display.width * k).rounded(), height: (display.height * k).rounded()))
+        func side(_ v: CGFloat) -> CGFloat { max(1, (v * k / grid).rounded()) * grid }
+        return ScreenMap(display: display, image: CGSize(width: side(display.width), height: side(display.height)))
     }
     /// Clamped inside the display, so a bad coordinate cannot leave it.
     public func toScreen(_ x: Double, _ y: Double) -> CGPoint {
