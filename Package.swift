@@ -15,6 +15,8 @@ let package = Package(
         .executableTarget(name: "Freehand", dependencies: ["FreehandCore", "FreehandMac"]),
         // A harmless window with known controls, used by scripts/e2e.sh.
         .executableTarget(name: "Playground"),
+        // Runs many tasks on a simulated desktop with made-up data, to compare models. Needs no permissions and never touches the real screen.
+        .executableTarget(name: "Bench", dependencies: ["FreehandCore"], resources: [.copy("Resources/sim.html")]),
         .testTarget(name: "FreehandCoreTests", dependencies: ["FreehandCore"]),
     ],
     swiftLanguageModes: [.v5]

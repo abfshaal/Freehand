@@ -17,9 +17,8 @@ import FreehandMac
     func applicationDidFinishLaunching(_ n: Notification) {
         let env = ProcessInfo.processInfo.environment
         let screen = desktop.screen
-        if let holo = env["FREEHAND_HOLO_URL"].flatMap(URL.init(string:)) {
-            let think = env["FREEHAND_HOLO_THINK"] != nil
-            agent = Agent(desktop: desktop, ui: Bridge(app: self)) { HoloClient(url: holo, think: think) { screen.map.image } }
+        if let local = env["FREEHAND_LOCAL_URL"].flatMap(URL.init(string:)) {
+            agent = Agent(desktop: desktop, ui: Bridge(app: self)) { LocalClient(url: local) { screen.map.image } }
         } else {
             agent = Agent(desktop: desktop, ui: Bridge(app: self), model: env["FREEHAND_MODEL"] ?? "gpt-6.1-terra", effort: env["FREEHAND_EFFORT"] ?? "low")
         }

@@ -16,7 +16,9 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else { throw CodexError(message: "No display to capture") }
         let me = content.applications.filter { $0.processID == getpid() } // keep our own overlay out of the picture
-        let filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
+        // Tests may go to a cloud model, so they see the app under test and nothing else on the screen.
+        let only = ProcessInfo.processInfo.environment["FREEHAND_ONLY_APP"].map { n in content.applications.filter { $0.applicationName == n } }
+        let filter = only.map { SCContentFilter(display: display, including: $0, exceptingWindows: []) } ?? SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
         let c = SCStreamConfiguration(), scale = CGFloat(filter.pointPixelScale)
         c.width = Int(CGFloat(display.width) * scale); c.height = Int(CGFloat(display.height) * scale)
         c.minimumFrameInterval = CMTime(value: 1, timescale: 20); c.queueDepth = 4

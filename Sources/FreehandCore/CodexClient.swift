@@ -7,7 +7,7 @@ public struct CodexError: Error, LocalizedError, CustomStringConvertible {
     public var description: String { message }
 }
 
-/// The model side of the agent. Codex (Terra) and Holo4 both speak this small thread/turn protocol.
+/// The model side of the agent. Codex (Terra) and local models both speak this small thread/turn protocol.
 public protocol Backend: AnyObject, Sendable {
     var onNotification: ((String, [String: Any]) -> Void)? { get set }
     var onToolCall: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)? { get set }

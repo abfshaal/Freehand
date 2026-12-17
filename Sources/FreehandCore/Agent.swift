@@ -67,7 +67,10 @@ public actor Agent {
             let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Freehand/workspace")
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let c = makeBackend()
-            c.onNotification = { [weak self] m, p in Task { await self?.notified(m, p) } }
+            // One at a time and in order: the last message must be in before the turn ends, or its text is lost.
+            let (events, feed) = AsyncStream<(String, [String: Any])>.makeStream()
+            c.onNotification = { m, p in feed.yield((m, p)) }
+            Task { [weak self] in for await (m, p) in events { await self?.notified(m, p) } }
             c.onToolCall = { [weak self] p, done in
                 guard let self else { return done(Self.result("Freehand is closing", ok: false)) }
                 Task { done(await self.toolCall(p)) }

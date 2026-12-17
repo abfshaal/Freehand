@@ -202,19 +202,19 @@ final class CoreTests: XCTestCase {
         u.add("New thing", now: t.addingTimeInterval(30)); XCTAssertEqual(u.text, "New thing")
     }
     func testHoloCoordinatesAndHistory() {
-        let h = HoloClient(url: URL(string: "http://x")!) { CGSize(width: 1440, height: 931) }
+        let h = LocalClient(url: URL(string: "http://x")!) { CGSize(width: 1440, height: 931) }
         let d = h.toPixels(["actions": [["type": "click", "x": 500, "y": 1000], ["type": "wait", "value": 2]]]) as! [String: Any]
         let a = d["actions"] as! [[String: Any]]
         XCTAssertEqual(a[0]["x"] as? Double, 720); XCTAssertEqual(a[0]["y"] as? Double, 931); XCTAssertEqual((a[1]["value"] as? NSNumber)?.intValue, 2)
         XCTAssertEqual(h.toModel("e1 Button \"Save\" at 720,931"), "e1 Button \"Save\" at 500,1000")
-        let hist = (0..<5).map { HoloClient.user("\($0)", "data:") }
-        XCTAssertEqual(HoloClient.trimmed(hist).filter { $0["content"] is String }.count, 2)
+        let hist = (0..<5).map { LocalClient.user("\($0)", "data:") }
+        XCTAssertEqual(LocalClient.trimmed(hist, keep: 3, limit: 3).filter { $0["content"] is String }.count, 2)
     }
     func testHoloCallsAreGroupedInOrder() {
-        let g = HoloClient.grouped([("1", "click", ["x": 1, "y": 2]), ("2", "type", ["text": "a"]), ("3", "read_ui", [:]), ("4", "key", ["keys": "return"]), ("5", "answer", ["content": "ok"])])
+        let g = LocalClient.grouped([("1", "click", ["x": 1, "y": 2]), ("2", "type", ["text": "a"]), ("3", "read_ui", [:]), ("4", "key", ["keys": "return"]), ("5", "answer", ["content": "ok"])])
         XCTAssertEqual(g.map(\.tool), ["act", "read_ui", "act", "answer"]); XCTAssertEqual(g[0].ids, ["1", "2"])
         XCTAssertNoThrow(try (g[0].args["actions"] as! [[String: Any]]).map(Action.parse))
-        for t in HoloClient.flatTools { XCTAssertNotNil(Action.Kind(rawValue: (t["function"] as! [String: Any])["name"] as! String)) }
+        for t in LocalClient.flatTools() { XCTAssertNotNil(Action.Kind(rawValue: (t["function"] as! [String: Any])["name"] as! String)) }
     }
     func testMalformedBatchRunsNothing() async {
         let d = FakeDesktop()
@@ -238,5 +238,18 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(try badge(["type": "type", "text": "private"]), "typed text is never repeated on screen")
         XCTAssertEqual(try Action.parse(["type": "open_url", "text": "https://www.youtube.com/results?search_query=x"]).site, "youtube.com")
         XCTAssertEqual(try Action.parse(["type": "open_url", "text": "mail.google.com"]).site, "mail.google.com")
+    }
+
+    func testProblemNote() {
+        XCTAssertEqual(LocalClient.problem("1. set_value FAILED: Password fields are yours to type. Remaining actions skipped."), "I could not finish: Password fields are yours to type.")
+        XCTAssertNil(LocalClient.problem("1. click: ok"))
+    }
+    func testLeakedToolCall() {
+        let s = #"click<|content_invoke_tool_json|>{"name":"click","args":{"x":5,"note":"a } b"}}and more"#
+        let f = LocalClient.leaked(s)?.0["function"] as? [String: Any]
+        XCTAssertEqual(f?["name"] as? String, "click")
+        let args = (try? JSONSerialization.jsonObject(with: Data((f?["arguments"] as? String ?? "").utf8))) as? [String: Any]
+        XCTAssertEqual(args?["note"] as? String, "a } b"); XCTAssertEqual(args?["x"] as? Int, 5)
+        XCTAssertNil(LocalClient.leaked("All done."))
     }
 }

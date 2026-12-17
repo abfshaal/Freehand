@@ -13,7 +13,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
     private var pointer: CGPoint?
     private var shortcuts: [pid_t: [String: String]] = [:], badges = 0
     private let lock = NSLock()
-    private var elements: [String: AXNode] = [:], woken = Set<pid_t>()
+    private var elements: [String: AXNode] = [:], numbers: [CFHashCode: [String]] = [:], counter = 0, woken = Set<pid_t>()
     public init() {}
 
     public func settle(brief: Bool) async {
@@ -108,6 +108,15 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
 
     // MARK: Controls
 
+    /// A control keeps its number between readings, so a number from an earlier list still means the same control.
+    private func number(_ n: AXNode) -> String {
+        lock.withLock {
+            let h = CFHash(n.ref)
+            if let k = numbers[h]?.first(where: { elements[$0].map { CFEqual($0.ref, n.ref) } ?? false }) { return k }
+            if elements.count > 1500 { elements = [:]; numbers = [:] }
+            counter += 1; let k = "e\(counter)"; numbers[h, default: []].append(k); elements[k] = n; return k
+        }
+    }
     public func readUI(query: String?) async -> String {
         wake()
         guard let f = front, let w = frontWindow() else { return "No window is open in front." }
@@ -118,16 +127,16 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             let n = queue[i]; i += 1
             let role = n.role
             if AXNode.actionable.contains(role), let r = n.frame, r.width > 2, r.height > 2, r.intersects(m.display) {
-                let label = n.label, value = n.isSecure ? "(hidden)" : ((n.get(kAXValueAttribute) as? NSObject).map { "\($0)" } ?? "")
+                let id = number(n), label = n.label, value = n.isSecure ? "(hidden)" : ((n.get(kAXValueAttribute) as? NSObject).map { "\($0)" } ?? "")
                 if q.isEmpty || (label + " " + value + " " + role).lowercased().contains(q) {
-                    let id = "e\(lines.count + 1)", p = m.toImage(r); found[id] = n
+                    let p = m.toImage(r); found[id] = n
                     let off = (n.get(kAXEnabledAttribute) as? Bool) == false ? " disabled" : ""
                     lines.append("\(id) \(role.dropFirst(2)) \"\(label.prefix(70))\"\(value.isEmpty ? "" : " = \(value.prefix(60))") at \(Int(p.midX)),\(Int(p.midY))\(off)")
                 }
             }
             queue += n.nodes(kAXChildrenAttribute)
         }
-        lock.withLock { elements = found }
+        lock.withLock { elements.merge(found) { _, n in n } }
         if lines.isEmpty { return "No matching controls in \(f.localizedName ?? "the app"). Use the screenshot instead." }
         return lines.joined(separator: "\n") + (cut ? "\n(list cut short; pass a query)" : "")
     }
@@ -225,7 +234,8 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         case .menu: return try await menu(a.path, stop)
         case .press:
             guard let e = element(a.element) else { throw CodexError(message: "unknown element; call read_ui again") }
-            if !e.press() { // some controls only answer to a real click
+            // Pop-up menus opened through accessibility do not always take the click that follows; opened by a real click they do.
+            if ["AXPopUpButton", "AXMenuButton"].contains(e.role) || !e.press() { // some controls only answer to a real click
                 guard let r = e.frame else { throw CodexError(message: "that control is gone; call read_ui again") }
                 try Input.click(CGPoint(x: r.midX, y: r.midY), button: nil, count: 1, flags: [], stop: stop)
             }
