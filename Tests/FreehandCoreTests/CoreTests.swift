@@ -21,6 +21,31 @@ final class FakeUI: AgentUI, @unchecked Sendable {
     func confirm(_ reason: String) async -> Bool? { asked.append(reason); return answer }
 }
 
+/// Answers every request at once, reporting a conversation of the given size.
+final class FakeBackend: Backend, @unchecked Sendable {
+    var onNotification: ((String, [String: Any]) -> Void)?, onToolCall: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)?, onExit: ((String) -> Void)?
+    var size = 0, threads = 0, turns: [(thread: String, text: String)] = []
+    func start(cwd: URL) async throws {}
+    func terminate() {}
+    func request(_ method: String, _ p: [String: Any]) async throws -> [String: Any] {
+        switch method {
+        case "thread/start": threads += 1; return ["thread": ["id": "t\(threads)"]]
+        case "turn/start":
+            let t = p["threadId"] as! String, id = "u\(turns.count)"
+            turns.append((t, (p["input"] as! [[String: Any]])[0]["text"] as! String))
+            Task { [self] in
+                try? await Task.sleep(for: .milliseconds(20))
+                await withCheckedContinuation { c in onToolCall?(["threadId": t, "turnId": id, "tool": "act", "arguments": ["actions": [["type": "type", "text": "typed \(id)"]]]]) { _ in c.resume() } }
+                onNotification?("thread/tokenUsage/updated", ["threadId": t, "tokenUsage": ["last": ["inputTokens": size]]])
+                onNotification?("item/completed", ["threadId": t, "item": ["type": "agentMessage", "text": "reply \(id)"]])
+                onNotification?("turn/completed", ["threadId": t, "turn": ["id": id, "status": "completed"]])
+            }
+            return ["turn": ["id": id]]
+        default: return [:]
+        }
+    }
+}
+
 private extension Verdict { var question: String { if case .confirm(let s) = self { return s }; return "" } }
 
 final class CoreTests: XCTestCase {
@@ -239,6 +264,38 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(g.map(\.tool), ["act", "read_ui", "act", "answer"]); XCTAssertEqual(g[0].ids, ["1", "2"])
         XCTAssertNoThrow(try (g[0].args["actions"] as! [[String: Any]]).map(Action.parse))
         for t in LocalClient.flatTools() { XCTAssertNotNil(Action.Kind(rawValue: (t["function"] as! [String: Any])["name"] as! String)) }
+    }
+    func converse(_ b: FakeBackend, _ said: [String], reset: Bool = false) async -> FakeDesktop {
+        let d = FakeDesktop(), a = Agent(desktop: d, ui: FakeUI(), limit: 100) { b }
+        for s in said {
+            await a.submit(s)
+            for _ in 0..<200 { if await !a.isWorking { break }; try? await Task.sleep(for: .milliseconds(10)) }
+            if reset { await a.reset() }
+        }
+        return d
+    }
+    func testLongConversationGoesOnFromNotes() async {
+        let b = FakeBackend(); b.size = 500
+        let d = await converse(b, ["first\n(a hint from Freehand)", "second", "third"])
+        XCTAssertEqual(b.turns.map(\.thread), ["t1", "t2", "t3"]); XCTAssertEqual(d.done.count, 3)
+        XCTAssertFalse(b.turns[0].text.contains("Earlier in this conversation"))
+        let t = b.turns[2].text
+        for s in ["\"first\"", "\"second\"", "typed u0", "typed u1", "reply u0", "reply u1"] { XCTAssertTrue(t.contains(s), s) }
+        XCTAssertFalse(t.contains("hint")); XCTAssertTrue(t.contains("request now:\nthird"))
+        XCTAssertLessThan(t.range(of: "reply u0")!.lowerBound, t.range(of: "reply u1")!.lowerBound)
+    }
+    func testShortConversationIsLeftAlone() async {
+        let b = FakeBackend(); b.size = 50; _ = await converse(b, ["first", "second"])
+        XCTAssertEqual(b.turns.map(\.thread), ["t1", "t1"]); XCTAssertFalse(b.turns[1].text.contains("Earlier"))
+    }
+    func testStartingFreshForgetsTheNotes() async {
+        let b = FakeBackend(); b.size = 500; _ = await converse(b, ["first", "second"], reset: true)
+        XCTAssertFalse(b.turns[1].text.contains("first"))
+    }
+    func testNotesStaySmallAndKeepTheNewest() {
+        let all = (0..<50).map { Past(said: ["request \($0) " + String(repeating: "x", count: 900)], did: ["step"], reply: "r") }, s = Past.digest(all)
+        XCTAssertLessThan(s.count, 4600); XCTAssertTrue(s.contains("request 49")); XCTAssertFalse(s.contains("request 10 "))
+        XCTAssertEqual(Past.digest([]), "")
     }
     func testMalformedBatchRunsNothing() async {
         let d = FakeDesktop()

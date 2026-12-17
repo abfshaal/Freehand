@@ -101,31 +101,36 @@ struct UI: AgentUI, @unchecked Sendable {
     func confirm(_ why: String) async -> Bool? { await MainActor.run { r.confirms.append(why); return !r.deny } }
 }
 
+let goesOn = "\n(The user went on after a pause. Most likely this is more of the text they are dictating: type it word for word after what you typed, in the same place, with a space between. Do not retype anything. If sending was part of the request, send once the text is complete. If this is clearly a new command, do that instead; if it is clearly meant for someone else, ignore it.)"
+
 @MainActor func bench() async {
     func opt(_ n: String) -> String? { CommandLine.arguments.firstIndex(of: n).flatMap { CommandLine.arguments.count > $0 + 1 ? CommandLine.arguments[$0 + 1] : nil } }
     let sim = Sim(), run = Runner(); await sim.load()
-    let all = ((try? JSONSerialization.jsonObject(with: Data(await call0(sim).utf8))) as? [JSON]) ?? []
+    // --session: one long conversation on one Mac, where later requests lean on earlier ones. Nothing is reset between them.
+    let session = CommandLine.arguments.contains("--session")
+    let all = ((try? JSONSerialization.jsonObject(with: Data(await sim.call(session ? "session" : "tasks").utf8))) as? [JSON]) ?? []
     let only = opt("--only").map { Set($0.split(separator: ",").map(String.init)) }, out = opt("--out") ?? "/dev/stdout", shots = opt("--shots"), name = opt("--name") ?? "terra"
     if let d = opt("--snap") { for t in all { _ = await sim.call("begin", t["id"]!); try? await sim.shot(nil).write(to: URL(fileURLWithPath: "\(d)/\(t["id"]!).jpg")) }; exit(0) }
     let url = opt("--url").flatMap(URL.init(string:))
-    let agent = Agent(desktop: sim, ui: UI(r: run)) {
+    let agent = Agent(desktop: sim, ui: UI(r: run), limit: opt("--limit").flatMap(Int.init)) {
         guard let url else { return CodexClient() }
         let c = LocalClient(url: url) { Sim.size }; c.onCall = { j in DispatchQueue.main.async { MainActor.assumeIsolated { run.calls.append(j) } } }; return c
     }
     FileManager.default.createFile(atPath: out, contents: nil, attributes: nil); let f = FileHandle(forWritingAtPath: out)
     for rep in 1...(Int(opt("--reps") ?? "1") ?? 1) { for t in all {
         let id = t["id"] as! String; if let only, !only.contains(id) { continue }
-        await js0(sim, id); await agent.reset(); run.clear(); sim.highlights = 0; sim.notes = []; run.deny = t["deny"] as? Bool ?? false
+        if !session || id == all[0]["id"] as? String { await js0(sim, id); await agent.reset() }
+        run.clear(); sim.highlights = 0; sim.notes = []; run.deny = t["deny"] as? Bool ?? false
         do { try await agent.warmUp() } catch { print("cannot start: \(error.localizedDescription)"); exit(1) }
         let t0 = Date(), say = t["say"] as! [String]; var last = Date()
         func done() -> Bool { run.ended.map { Date().timeIntervalSince($0) > 0.7 } ?? false }
-        await agent.submit(say[0])
+        await agent.submit(say[0].hasPrefix("dict:") ? say[0].dropFirst(5) + goesOn : say[0])
         for s in say.dropFirst() {
             let text = String(s.split(separator: ":", maxSplits: 1)[1])
             if s.hasPrefix("+act") { while run.acts.isEmpty, !done(), Date().timeIntervalSince(t0) < 60 { try? await Task.sleep(for: .milliseconds(20)) }; await agent.submit(text) }
             else { // spoken two seconds later, handed over the way the app does it
                 while Date().timeIntervalSince(last) < 2 { try? await Task.sleep(for: .milliseconds(20)) }
-                last = Date(); await agent.submit(text + "\n(The user went on after a pause. Most likely this is more of the text they are dictating: type it word for word after what you typed, in the same place, with a space between. Do not retype anything. If sending was part of the request, send once the text is complete. If this is clearly a new command, do that instead; if it is clearly meant for someone else, ignore it.)")
+                last = Date(); await agent.submit(text + goesOn)
             }
         }
         while !done(), Date().timeIntervalSince(t0) < 150 { try? await Task.sleep(for: .milliseconds(30)) }
@@ -140,7 +145,6 @@ struct UI: AgentUI, @unchecked Sendable {
     } }
     await agent.shutdown(); exit(0)
 }
-@MainActor func call0(_ s: Sim) async -> String { await s.call("tasks") }
 @MainActor func js0(_ s: Sim, _ id: String) async { _ = await s.js("sim.begin(\(lit(id)))") }
 setvbuf(stdout, nil, _IONBF, 0)
 NSApplication.shared.setActivationPolicy(.prohibited)
