@@ -13,7 +13,7 @@ let package = Package(
         // macOS side: capture, input, Accessibility, speech.
         .target(name: "FreehandMac", dependencies: ["FreehandCore", .product(name: "FluidAudio", package: "FluidAudio")]),
         .executableTarget(name: "Freehand", dependencies: ["FreehandCore", "FreehandMac"]),
-        // A harmless window with known controls, used by scripts/e2e.sh.
+        // A harmless window with known controls, for trying things out without risk.
         .executableTarget(name: "Playground"),
         // Runs many tasks on a simulated desktop with made-up data, to compare models. Needs no permissions and never touches the real screen.
         .executableTarget(name: "Bench", dependencies: ["FreehandCore"], resources: [.copy("Resources/sim.html")]),

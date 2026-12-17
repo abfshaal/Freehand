@@ -6,7 +6,7 @@ public struct LocalProfile: Sendable {
     public var keep = 2, limit = 8     // at `limit` screenshots, drop back to `keep`. Dropping rarely keeps the server's prompt cache useful.
     public var body = "{}"             // merged into each request, as JSON
     public init() {}
-    /// Settings found by testing on 17 December 2026. Anything else gets the defaults.
+    /// Settings found by testing. Anything else gets the defaults.
     public static func named(_ model: String) -> LocalProfile {
         var p = LocalProfile(); let m = model.lowercased(), env = ProcessInfo.processInfo.environment
         if m.contains("holo") { p.keep = 2; p.limit = 3 }

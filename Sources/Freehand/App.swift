@@ -62,7 +62,7 @@ import FreehandMac
         buildMenu()
         if !key || !type { overlay.show(.error, "A shortcut is taken by another app", "Use the menu bar icon instead", hideAfter: 8) }
         Task {
-            do { try await agent.warmUp() } catch { overlay.show(.error, "Codex is not ready", error.localizedDescription, hideAfter: 10) }
+            do { try await agent.warmUp() } catch { overlay.show(.error, "The model is not ready", error.localizedDescription, hideAfter: 10) }
         }
         Task {
             overlay.show(.busy, "Loading the speech model", "The first time downloads it")
@@ -223,7 +223,7 @@ import FreehandMac
             if pieces != before { log("not asked yet: still talking"); return nil }
         }
         tooEarly = false
-        log("confirm: \(reason)")
+        log("confirm\(oneShot == nil ? "" : ": \(reason)")") // the system log must not hold what is on the screen
         if ProcessInfo.processInfo.environment["FREEHAND_AUTO_DENY"] != nil { return false }
         monitor.arm(false, escape: true) // moving the mouse to the buttons is not a takeover; Esc still stops
         let yes = await overlay.confirm(reason)
