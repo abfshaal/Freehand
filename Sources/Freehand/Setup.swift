@@ -19,6 +19,7 @@ import SwiftUI
     @Published var gateNote: String?
     let gate: Gate, ollama: OllamaServer, transcriber: Transcriber
     let started: Preferences
+    static let ollamaPage = URL(string: "https://ollama.com/download")!
     private var timer: Timer?, serverOK = false
 
     init(gate: Gate, ollama: OllamaServer, transcriber: Transcriber) {
@@ -38,6 +39,9 @@ import SwiftUI
         health.microphone = SystemCheck.granted(.microphone)
         health.accessibility = SystemCheck.granted(.accessibility)
         health.screenRecording = SystemCheck.granted(.screenRecording)
+        let had = health.gateRuntime
+        health.gateRuntime = OllamaServer.binary() != nil // a file check, so installing Ollama shows up while the window is open
+        if health.gateRuntime, !had { Task { await refresh(full: true) } }
     }
     /// Everything at once. Starting the private Ollama is quick, and it is needed to see whether the model is there.
     func refresh(full: Bool) async {
@@ -131,9 +135,12 @@ struct SetupView: View {
             }
             GroupBox("Model that does the work") {
                 Picker("", selection: Binding(get: { m.useServer }, set: { m.chooseServer($0) })) {
-                    Text("GPT-6.1 Terra (cloud)").tag(false); Text("My own model server").tag(true)
+                    Text("GPT-6.1 Terra (cloud)").tag(false); Text("Local models").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().padding(.vertical, 4)
                 if m.useServer {
+                    Row(done: m.health.gateRuntime, title: "Ollama", detail: m.health.gateRuntime ? "Installed." : "Local models need Ollama on this Mac. Install it from ollama.com, then come back: this turns green by itself.") {
+                        Button("Get Ollama") { NSWorkspace.shared.open(SetupModel.ollamaPage) }
+                    }
                     Row(done: m.health.brainReady, title: "Model server", detail: m.serverNote ?? "Any OpenAI-compatible server, such as vLLM or llama.cpp. Requests and screenshots go only there.") {
                         HStack { TextField("http://127.0.0.1:8960/v1", text: $m.serverText).frame(width: 190); Button(m.testing ? "Testing…" : "Test") { m.testServer() }.disabled(m.testing) }
                     }
@@ -148,13 +155,13 @@ struct SetupView: View {
                 Row(done: m.health.speechModel, title: "Speech to text", detail: m.speechNote ?? "Parakeet, about 0.6 GB. Runs on this Mac.") {
                     if let p = m.speechProgress { ProgressView(value: p).frame(width: 140) } else { Button("Download") { m.downloadSpeech() } }
                 }
-                if m.health.gateRuntime {
+                if m.health.gateRuntime || m.useServer { // with local models, the Ollama row is shown above
                     Row(done: m.health.gateModel, title: "Request detection", detail: m.gateNote ?? "Llama 3.2 3B through Ollama, about 2 GB. Decides what you said to Freehand.") {
-                        if let p = m.gateProgress { ProgressView(value: p).frame(width: 140) } else { Button("Download") { m.downloadGate() } }
+                        if let p = m.gateProgress { ProgressView(value: p).frame(width: 140) } else { Button("Download") { m.downloadGate() }.disabled(!m.health.gateRuntime) }
                     }
                 } else {
                     Row(done: false, title: "Ollama", detail: "Runs the small model that decides what you said to Freehand. Install it, then come back here.") {
-                        HStack { Link("Get Ollama", destination: URL(string: "https://ollama.com/download")!); Button("Check again") { Task { await m.refresh(full: true) } } }
+                        Button("Get Ollama") { NSWorkspace.shared.open(SetupModel.ollamaPage) }
                     }
                 }
             }
