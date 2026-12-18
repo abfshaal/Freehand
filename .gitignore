@@ -1,5 +1,6 @@
 .build/
 dist/
+release/
 .DS_Store
 # Test results can show what was on screen
 *.jsonl

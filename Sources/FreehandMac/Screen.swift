@@ -12,11 +12,13 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     public static let modelWidth: CGFloat = {
         let env = ProcessInfo.processInfo.environment
         if let w = env["FREEHAND_WIDTH"].flatMap(Double.init), w >= 640 { return w }
-        return env["FREEHAND_LOCAL_URL"] == nil ? 1440 : 2560
+        return localModel ? 2560 : 1440
     }()
+    /// A model server chosen in setup, or with FREEHAND_LOCAL_URL.
+    private static var localModel: Bool { if case .server = Preferences.load().brain { return true }; return false }
 
     /// Inkling sees in blocks of 40 pixels. With part of a block left over at the edge, its clicks land half a block or a whole one to the side.
-    private static let grid: CGFloat = ProcessInfo.processInfo.environment["FREEHAND_LOCAL_URL"] == nil ? 1 : 40
+    private static let grid: CGFloat = localModel ? 40 : 1
 
     public var map: ScreenMap { ScreenMap.fit(display: CGDisplayBounds(CGMainDisplayID()), maxWidth: Self.modelWidth, grid: Self.grid) }
 

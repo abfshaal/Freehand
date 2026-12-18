@@ -18,17 +18,16 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
     var phraseBegan = Date.distantPast, question: (text: String, shown: Date)?
     var said = "", asked = false, tokens = (all: 0, fresh: 0, calls: 0), session = 0, tokenItem: NSMenuItem?
+    let setup = SetupWindow()
+    var loginItem: NSMenuItem?
 
     init(oneShot: String?) { self.oneShot = oneShot }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        let env = ProcessInfo.processInfo.environment
         let screen = desktop.screen
-        if let local = env["FREEHAND_LOCAL_URL"].flatMap(URL.init(string:)) {
-            agent = Agent(desktop: desktop, ui: Bridge(app: self)) { LocalClient(url: local) { screen.map.image } }
-        } else {
-            let model = env["FREEHAND_MODEL"] ?? "gpt-6.1-terra"
-            agent = Agent(desktop: desktop, ui: Bridge(app: self), model: model, effort: env["FREEHAND_EFFORT"] ?? "low")
+        switch Preferences.load().brain { // chosen in the setup window; FREEHAND_LOCAL_URL and FREEHAND_MODEL still override
+        case .server(let local): agent = Agent(desktop: desktop, ui: Bridge(app: self)) { LocalClient(url: local) { screen.map.image } }
+        case .terra(let model, let effort): agent = Agent(desktop: desktop, ui: Bridge(app: self), model: model, effort: effort)
         }
         desktop.onHighlight = { r, t in DispatchQueue.main.async { self.overlay.highlight(r, t) } }
         desktop.onSay = { t in DispatchQueue.main.async { self.overlay.write(t) } }
@@ -64,7 +63,9 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             return
         }
 
-        askForPermissions()
+        startMonitor()
+        setup.onFinish = { changed in if changed { SetupWindow.relaunch() } }
+        Task { [gate, ollama] in if !(await SetupModel.check(gate: gate, ollama: ollama)).complete { self.openSetup() } }
         let key = HotKeys.shared.add(kVK_Space) { if $0 { self.toggleLive() } }
         let type = HotKeys.shared.add(kVK_ANSI_T) { if $0 { self.typeRequest() } }
         _ = HotKeys.shared.add(kVK_ANSI_Y) { if $0, self.overlay.isConfirming { self.overlay.answer(true) } }
@@ -73,22 +74,21 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         Task {
             do { try await agent.warmUp() } catch { overlay.show(.error, "The model is not ready", error.localizedDescription, hideAfter: 10) }
         }
-        Task {
+        if Transcriber.isDownloaded || ProcessInfo.processInfo.environment["FREEHAND_PLAY"] != nil { Task {
             overlay.show(.busy, "Loading the speech model", "The first time downloads it")
             do {
                 try await transcriber.load { p in DispatchQueue.main.async { self.overlay.state.detail = "\(Int(p * 100))%" } }
                 overlay.show(.done, "Ready", "Press ⌃⌥Space to start a conversation, or ⌃⌥T to type", hideAfter: 5)
                 if ProcessInfo.processInfo.environment["FREEHAND_PLAY"] != nil { startLive() }
             } catch { overlay.show(.error, "Speech model failed to load", error.localizedDescription, hideAfter: 10) }
-        }
+        } }
     }
     func applicationWillTerminate(_ n: Notification) { let a = agent!; listener.stop(); ollama.terminate(); Task.detached { await a.shutdown() }; usleep(100_000) }
 
-    func askForPermissions() {
-        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
-        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        startMonitor()
+    @objc func openSetup() { setup.show(gate: gate, ollama: ollama, transcriber: transcriber) }
+    @objc func toggleStartAtLogin() {
+        do { try SetupWindow.setStartsAtLogin(!SetupWindow.startsAtLogin) } catch { overlay.show(.error, "Could not change Start at login", error.localizedDescription, hideAfter: 6) }
+        loginItem?.state = SetupWindow.startsAtLogin ? .on : .off
     }
     func startMonitor() { monitor.start() }
 
@@ -100,6 +100,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         add("Start / end conversation  ⌃⌥Space", #selector(toggleLive)); add("Type a request  ⌃⌥T", #selector(typeRequest)); add("Stop  Esc", #selector(stopAction))
         add("New conversation", #selector(newConversation)); m.addItem(.separator())
         add("No Terra tokens used yet", nil); tokenItem = m.items.last
+        m.addItem(.separator()); add("Setup and health check…", #selector(openSetup))
+        add("Start at login", #selector(toggleStartAtLogin)); loginItem = m.items.last; loginItem?.state = SetupWindow.startsAtLogin ? .on : .off
         m.addItem(.separator()); add("Quit Freehand", #selector(quit))
         i.menu = m; item = i
     }
@@ -181,8 +183,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
 
     func ready() -> Bool {
         guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
-            overlay.show(.error, "Freehand needs Screen Recording and Accessibility", "System Settings > Privacy & Security, then reopen Freehand", hideAfter: 10)
             if oneShot != nil { log("missing permissions"); exit(2) }
+            overlay.show(.error, "Freehand needs Screen Recording and Accessibility", "The setup window shows what is missing", hideAfter: 6); openSetup()
             return false
         }
         startMonitor()

@@ -108,6 +108,25 @@ public struct Gate: Sendable {
         return Heard(rawValue: s) ?? .ignore
     }
 
+    /// Whether the detection model is already on this Mac.
+    public func hasModel() async -> Bool {
+        var r = URLRequest(url: url.appendingPathComponent("api/tags"), timeoutInterval: 2); r.httpMethod = "GET"
+        guard let (d, _) = try? await URLSession.shared.data(for: r), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return false }
+        let names = (o["models"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+        return names.contains(model) || names.contains(model + ":latest")
+    }
+    /// Downloads the detection model, reporting progress from 0 to 1.
+    public func pull(progress: @escaping @Sendable (PullProgress) -> Void) async throws {
+        var r = URLRequest(url: url.appendingPathComponent("api/pull"), timeoutInterval: 3600); r.httpMethod = "POST"
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["model": model, "stream": true])
+        let (bytes, response) = try await URLSession.shared.bytes(for: r)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CodexError(message: "Ollama refused the download") }
+        for try await line in bytes.lines {
+            guard let p = PullProgress.parse(line) else { continue }
+            if p.status.hasPrefix("error: ") { throw CodexError(message: String(p.status.dropFirst(7))) }
+            progress(p)
+        }
+    }
     public func reachable() async -> Bool {
         var r = URLRequest(url: url.appendingPathComponent("api/version"), timeoutInterval: 1); r.httpMethod = "GET"
         return ((try? await URLSession.shared.data(for: r))?.1 as? HTTPURLResponse)?.statusCode == 200

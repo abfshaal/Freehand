@@ -24,7 +24,7 @@ The larger model is either GPT-6.1 Terra through the Codex CLI, or an open model
 
 - Audio is transcribed on your Mac and is not sent anywhere.
 - **By default, requests and screenshots of your screen go to OpenAI** through your own Codex sign-in. Freehand does not read or store that sign-in.
-- With `FREEHAND_LOCAL_URL` set, requests and screenshots go only to that server.
+- With your own model server chosen in setup (or `FREEHAND_LOCAL_URL` set), requests and screenshots go only to that server.
 - Freehand keeps no record of your requests or screens on disk.
 
 ## Safety
@@ -39,21 +39,30 @@ These rules look at labels, roles and app names, so they can miss something. Do 
 
 ## Requirements
 
-- An Apple silicon Mac with macOS 14 or later, and Swift 6
-- [Ollama](https://ollama.com) installed with Homebrew or in `/usr/local/bin`
+- An Apple silicon Mac with macOS 14 or later
+- [Ollama](https://ollama.com/download), for the small model that decides what you said to Freehand
 - For the larger model, one of these:
-  - the Codex CLI, signed in with `codex login`
+  - the [Codex CLI](https://github.com/openai/codex), signed in to your ChatGPT account
   - a local model server: see [Running fully locally with open models](#running-fully-locally-with-open-models)
 
 ## Install
 
+Download `Freehand-<version>.dmg` from [Releases](https://github.com/abfshaal/Freehand/releases), drag Freehand to Applications and open it. A setup window lists what is missing, with a button for each:
+
+- the Microphone, Accessibility and Screen Recording permissions (Freehand reopens itself after Screen Recording)
+- the larger model: sign in to Codex, or enter your model server's address and test it
+- the downloads: speech to text (about 0.6 GB) and the request detection model (about 2 GB, through Ollama)
+
+**Setup and health check…** in the menu bar menu opens it again later, and **Start at login** keeps Freehand running.
+
+To build from source instead, with Swift 6:
+
 ```sh
-ollama pull llama3.2:3b
 ./scripts/build.sh
 open dist/Freehand.app
 ```
 
-Allow Microphone, Screen Recording and Accessibility when asked, then reopen Freehand. The speech model downloads the first time.
+`scripts/release.sh` builds the DMG. Set `SIGN_IDENTITY` (and `NOTARY_PROFILE`) to sign and notarize it; without them it is signed ad hoc and other Macs warn before opening it. Pushing a `v*` tag runs the same script on GitHub Actions and attaches the DMG to a release.
 
 | Shortcut | What it does |
 |---|---|
@@ -145,13 +154,7 @@ If the server is another machine, keep it on localhost there and use a tunnel, s
 ssh -N -L 8960:127.0.0.1:8960 you@your-server
 ```
 
-Quit Freehand if it is running, then:
-
-```sh
-open --env FREEHAND_LOCAL_URL=http://127.0.0.1:8960/v1 dist/Freehand.app
-```
-
-**Set `FREEHAND_LOCAL_URL` every time you start Freehand.** If you open it normally, it uses Codex and sends screenshots to OpenAI.
+Then open **Setup and health check…**, choose **My own model server**, enter `http://127.0.0.1:8960/v1` and press **Test**. Freehand restarts with it and keeps the choice. For a single run, `open --env FREEHAND_LOCAL_URL=http://127.0.0.1:8960/v1 /Applications/Freehand.app` overrides the setting.
 
 ### Other models and settings
 
@@ -159,7 +162,7 @@ Freehand works with OpenAI-compatible servers that support images and tool calls
 
 | Setting | Meaning |
 |---|---|
-| `FREEHAND_LOCAL_URL` | Use this server instead of Codex |
+| `FREEHAND_LOCAL_URL` | Use this server instead of Codex, overriding the setup window |
 | `FREEHAND_LOCAL_COORDS` | `pixels`, or anything else for 0-1000 |
 | `FREEHAND_WIDTH` | Widest screenshot to send, in pixels. Normally 2560 for a local server and 1440 for Codex. Smaller is faster, but small targets are missed |
 | `FREEHAND_LOCAL_BODY` | JSON merged into each request |

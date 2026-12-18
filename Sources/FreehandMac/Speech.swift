@@ -6,10 +6,13 @@ import Foundation
 public actor Transcriber {
     private var manager: AsrManager?, layers = 2
     public init() {}
+    public static let version = AsrModelVersion.ultra
+    /// Whether the speech model is already on this Mac, so the first conversation does not wait for a download.
+    public static var isDownloaded: Bool { AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: version), version: version) }
 
     public func load(progress: (@Sendable (Double) -> Void)? = nil) async throws {
         guard manager == nil else { return }
-        let models = try await AsrModels.downloadAndLoad(version: .ultra, progressHandler: { p in progress?(p.fractionCompleted) })
+        let models = try await AsrModels.downloadAndLoad(version: Self.version, progressHandler: { p in progress?(p.fractionCompleted) })
         let m = AsrManager(config: .default)
         try await m.loadModels(models)
         layers = await m.decoderLayerCount
