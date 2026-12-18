@@ -60,7 +60,7 @@ public final class Conversation: @unchecked Sendable {
             defer { next(); openUntil = now.addingTimeInterval(Self.window) }
             glued = false
             guard !words.isEmpty else { return }
-            if !cut, !wasGlued, let q = await question(), let yes = Gate.reply(text, to: q) {
+            if !cut, !wasGlued, await question() != nil, let yes = Gate.reply(text) {
                 carry.clear(); if yes { dictating = false }
                 return await emit(.answer(yes))
             }
@@ -98,8 +98,8 @@ public final class Conversation: @unchecked Sendable {
         }
         guard !words.isEmpty else { return }
         await emit(.caption(text))
+        if await question() != nil, Gate.reply(text) != nil { return } // first, so "cancel" answers the question instead of stopping everything; "no" may become "no, make it shorter": decided at the pause
         if s.doing != nil, !halted, sent == 0, Gate.rule(text, working: true, asked: false) == .stop { halted = true; return await emit(.stop) }
-        if let q = await question(), Gate.reply(text, to: q) != nil { return } // "send" may become "send it to Sam": decided at the pause
         if goesOn { return } // already known to be wanted; it goes as one piece at the pause
         // Only words that two passes in a row agree on: the newest word is often cut in half.
         var stable = 0

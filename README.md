@@ -1,14 +1,22 @@
 # Freehand
 
+![Freehand: talk to your Mac. It clicks, types and asks before anything risky.](docs/media/freehand-hero.png)
+
 Live voice control for the Mac. Start a conversation and talk: Freehand works out what is meant for it, starts while you are still speaking, and shows every click, keystroke and menu on screen with its own pointer. It answers in text and never speaks.
 
 This is an early, experimental project. It controls your real Mac, so watch it while it works. Press **Esc** to stop it at any time.
+
+![Freehand copies a GitHub link, switches to ChatGPT, closes the sidebar, pastes the link with a question, and asks before sending](docs/media/freehand-demo.gif)
+
+*Sped up 2.5×, with the pauses between requests cut. The spoken requests were generated speech, shown as captions. [Video at real speed](docs/media/freehand-demo.mp4).*
 
 ## How it works
 
 1. **Speech to text** runs on your Mac (Parakeet, through [FluidAudio](https://github.com/FluidInference/FluidAudio)).
 2. **A small local model** (Llama 3.2 3B in Ollama) decides whether what you said is a request, a question, or not meant for Freehand.
 3. **A larger model** looks at the screen and acts with tools: click, type, shortcuts, menus, opening apps and links, reading controls.
+
+Some everyday requests can only mean one thing, and Freehand does those at once without the larger model ([Quick.swift](Sources/FreehandCore/Quick.swift)): going to a terminal session by name and typing a prompt there, browser keys such as "new tab" and "go back", scrolling, opening an app, a web address or a Google search, and clicking a button you name exactly. Anything less clear goes to the larger model as before, and the safety rules apply either way.
 
 The larger model is either GPT-6.1 Terra through the Codex CLI, or an open model on a machine you control.
 
@@ -17,6 +25,7 @@ The larger model is either GPT-6.1 Terra through the Codex CLI, or an open model
 - Audio is transcribed on your Mac and is not sent anywhere.
 - **By default, requests and screenshots of your screen go to OpenAI** through your own Codex sign-in. Freehand does not read or store that sign-in.
 - With `FREEHAND_LOCAL_URL` set, requests and screenshots go only to that server.
+- Freehand keeps no record of your requests or screens on disk.
 
 ## Safety
 
@@ -24,7 +33,7 @@ Rules in [Safety.swift](Sources/FreehandCore/Safety.swift) run on your Mac, what
 
 - It will not type into password fields or touch password managers.
 - It asks first before actions that look like sending, deleting, buying or installing, before running terminal commands, and before running AppleScript.
-- You can approve with the button, ⌃⌥Y, or your voice. Only short, clear answers count, such as "yes" or "go ahead", and "send" cannot approve a delete.
+- You can approve with the button, ⌃⌥Y, or your voice. By voice, only "yes" and "cancel" count ("no" also declines).
 
 These rules look at labels, roles and app names, so they can miss something. Do not rely on them as your only protection.
 
@@ -61,7 +70,7 @@ In this setup no speech, text or screenshot goes to a cloud service, and the Cod
 |---|---|---|---|---|
 | Speech to text | Parakeet Ultra, through FluidAudio | Your Mac | 0.6 GB on disk | CC BY 4.0 |
 | Deciding what is meant for Freehand | Llama 3.2 3B, through Ollama | Your Mac | 2.0 GB on disk, about 2.3 GB of memory | Llama 3.2 Community License |
-| Seeing the screen and acting | Inkling-2-Mini, through llama.cpp | A GPU machine | about 19 GB on disk, about 20 GB of GPU memory | Apache 2.0 |
+| Seeing the screen and acting | Inkling-2-Mini, through vLLM or llama.cpp | A GPU machine | about 19 GB on disk; about 34 GB of memory with vLLM, about 20 GB with llama.cpp | Apache 2.0 |
 
 All three have open weights, but the Llama licence adds its own conditions and is not a standard open source licence. A small Silero model (MIT) also detects when you are speaking.
 
@@ -70,7 +79,7 @@ All three have open weights, but the Llama licence adds its own conditions and i
 | | What we tested on | Notes |
 |---|---|---|
 | Mac | M1 Pro, 32 GB, macOS 15.1 | The app targets macOS 14 or later on Apple silicon |
-| Model server | NVIDIA DGX Spark, 128 GB of shared memory, CUDA 13.0 | Allow at least 20 GB of free GPU memory for Inkling |
+| Model server | A Linux server with an NVIDIA GPU, 128 GB of memory and CUDA 13.0 | Allow at least 20 GB of free memory for Inkling with llama.cpp, and about 50 GB while vLLM loads |
 
 We have not tested other GPUs, or running all three models on one Mac. Inkling might fit on a Mac with 32 GB, but it would leave little room for anything else and reading screenshots would probably be slower.
 
@@ -82,7 +91,26 @@ Follow [Install](#install), but skip the Codex CLI.
 
 ### 2. Set up the model server
 
-We used llama.cpp v1.2.0, built with CUDA:
+There are two ways to serve Inkling. vLLM reads a screenshot about twice as fast, which makes each step about twice as fast (see [Speed](#speed)). llama.cpp needs about half the memory and starts in 20 seconds instead of 3 to 5 minutes. Both listen on port 8960, so Freehand does not need to know which one runs.
+
+**vLLM.** Inkling 2 Mini needs a nightly build until vLLM 0.36 is released. We used `0.36.0rc1.dev308` and the model's own checkpoint, which includes the drafter:
+
+```sh
+uv venv --python 3.12 venv
+uv pip install --python venv/bin/python 'vllm==0.36.0rc1.dev308+gd52acf286' huggingface_hub --prerelease=allow --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
+venv/bin/hf download thinkingmachines/Inkling-2-Mini --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c
+venv/bin/vllm serve thinkingmachines/Inkling-2-Mini --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c \
+  --served-model-name inkling-2-mini --host 127.0.0.1 --port 8960 \
+  --gpu-memory-utilization 0.26 --max-model-len 32768 --max-num-seqs 2 --max-num-batched-tokens 8192 --enable-prefix-caching \
+  --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling --limit-mm-per-prompt '{"image": 8, "video": 0}' \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+```
+
+Nightly builds are removed after a few days, so you may need a newer one. `--gpu-memory-utilization` is a share of all the memory in the machine: 0.26 of 128 GB. The image limit must be at least 6, the number of screenshots Freehand keeps in a conversation. The drafter only accepts 7 tokens.
+
+If the server also runs other programs, empty its file cache before you load a model. When the cache is full, loading a model can push the other programs into swap.
+
+**llama.cpp.** We used v1.2.0, built with CUDA:
 
 ```sh
 git clone --depth 1 -b v1.2.0 https://github.com/ggml-org/llama.cpp
@@ -103,7 +131,7 @@ Start the server with the settings we tested:
 ```sh
 build/bin/llama-server --alias inkling-2-mini --host 127.0.0.1 --port 8960 \
   -m models/Inkling-2-Mini-NVFP4.gguf --mmproj models/mmproj-Inkling-2-Mini-BF16.gguf \
-  -md models/dspark-Inkling-2-Mini-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 4 \
+  -md models/dspark-Inkling-2-Mini-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 3 \
   -c 32768 --image-max-tokens 4096 -ngl 999 -fa on --jinja --parallel 1
 ```
 
@@ -141,7 +169,7 @@ Freehand works with OpenAI-compatible servers that support images and tool calls
 
 ## Model tests
 
-We ran these tests on 16 and 17 December 2026. The open models ran on the DGX Spark described above, one at a time, sharing it with other services.
+We ran these tests on 16 and 17 December 2026. The open models ran on the model server described above, one at a time, sharing it with other services.
 
 ### Seeing the screen and acting
 
@@ -183,6 +211,41 @@ What we learned about each model:
 - DeepSeek-V4.1-Flash and Inkling-2-Small were too large for our server, so we did not run them. Holo4-27B (non-commercial licence) and Holotron4-30B are also untested.
 
 Inkling, Qwen4, Qwen3.8-27B, Gemma 4, Holo4 and UI-Mate are released under Apache 2.0. Qwen3.8-Flash-Next uses the Qwen Community License.
+
+### Speed
+
+On 18 December 2026 we looked for ways to make Inkling faster. The table above is from before that work.
+
+**Requests that skip the model.** Going to a terminal session and typing a prompt took the model four or more steps, about 11 s in the simulated task, and once 117 s when it sat waiting for the coding agent to finish. Done directly through the session manager's own commands (TUIOS), switching and typing took 0.06 to 0.12 s in our timing. We have not yet tried this path through the whole app on a real screen.
+
+**vLLM instead of llama.cpp.** Time for the model to read one new screenshot, with the GPU otherwise idle:
+
+| Screenshot | Tokens | llama.cpp | vLLM |
+|---|---|---|---|
+| 1440 wide | 847 | 1.06 s | 0.46 to 0.53 s |
+| 2560 wide (what the app sends) | 2,323 | 2.75 s | 1.14 to 1.20 s |
+
+Writing a reply takes about the same on both, roughly 18 ms per token.
+
+The 36 simulated tasks, with the request arriving 2.5 s after the user starts to speak. Another service was using the GPU for most of every run, so these times are about twice what an idle GPU gives:
+
+| Server | Passed | Median per task | Median per model call | GPU shared for |
+|---|---|---|---|---|
+| llama.cpp | 34/36 | 14.5 s | 3.96 s | 67% of the run |
+| vLLM, earlier client | 35/36, 35/36 | 8.6 s, 9.1 s | 1.63 s, 2.32 s | 60%, 81% |
+| vLLM, final client | 36/36, 35/36 | 10.4 s, 12.1 s | 2.59 s, 2.67 s | 84%, 100% |
+
+A second llama.cpp run was cut short after 15 tasks (14 passed, 4.29 s per call).
+
+**The other service matters as much as the server.** While another service on the same GPU is transcribing speech, every Inkling call takes about twice as long, on either server. It was busy for 60% to 100% of each run that night.
+
+What did not help:
+
+- Sending the screenshot before the request, so that the server reads it while the user is still speaking. The first action was no faster. Inkling then thought longer, and pressed Return when asked only to type. It is off (`pictureFirst`).
+- Letting the model finish in the same reply as its last step. It almost never took the offer, so we removed it.
+- Larger batches in llama.cpp (`-ub 2048`, `--mtmd-batch-max-tokens 4096`): no change. More draft tokens (7): slower. Three draft tokens instead of four: about 10% faster writing.
+
+Not solved: one simulated task (type a prompt into a coding agent without sending it) fails about half the time on either server, because the model presses Return. On a real Mac Freehand asks before a Return in a terminal.
 
 ### Deciding what is meant for Freehand
 

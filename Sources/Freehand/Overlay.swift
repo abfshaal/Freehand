@@ -27,17 +27,26 @@ private struct Pill: View {
     }
 }
 
+/// The question that holds everything up, so it is large, in the middle of the screen. Its glow fades once as it appears, then it stays still.
 private struct ConfirmView: View {
-    let reason: String, say: String?, answer: (Bool) -> Void
+    let reason: String, voice: Bool, answer: (Bool) -> Void
+    @State private var glow = true
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ScrollView { Text(reason).font(.system(size: 12, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 90).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 6) {
-                if let say { Text("Say “\(say)” or “no”").font(.system(size: 11)).foregroundStyle(.secondary) }
-                Spacer(); Button("Don’t allow") { answer(false) }; Button("Allow  ⌃⌥Y") { answer(true) }.buttonStyle(.borderedProminent)
-            }.controlSize(.small)
-        }.padding(12).frame(width: 340).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.15)))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill").font(.system(size: 18, weight: .bold))
+                Text("Freehand is waiting for your OK").font(.system(size: 17, weight: .bold))
+            }.foregroundStyle(.orange)
+            ScrollView { Text(reason).font(.system(size: 16, weight: .medium)).lineSpacing(3).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 160).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                if voice { Text("Say “yes” or “cancel”").font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary) }
+                Spacer(); Button("Cancel") { answer(false) }; Button("Allow  ⌃⌥Y") { answer(true) }.buttonStyle(.borderedProminent).tint(.orange)
+            }.controlSize(.large)
+        }.padding(20).frame(width: 520).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.orange.opacity(0.8), lineWidth: 2))
+        .shadow(color: .orange.opacity(glow ? 0.6 : 0), radius: 18).shadow(color: .black.opacity(0.25), radius: 10, y: 3)
+        .padding(30) // room for the glow
+        .onAppear { withAnimation(.easeOut(duration: 1.5)) { glow = false } }
     }
 }
 
@@ -128,6 +137,12 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
         p.setFrameOrigin(CGPoint(x: f.midX - p.frame.width / 2, y: f.maxY - p.frame.height - 6))
     }
 
+    /// Where the eyes already are: the middle of the screen, a little above centre.
+    private static func placeInMiddle(_ p: NSPanel) {
+        guard let f = NSScreen.screens.first?.visibleFrame else { return }
+        p.setFrameOrigin(CGPoint(x: f.midX - p.frame.width / 2, y: f.minY + f.height * 0.58 - p.frame.height / 2))
+    }
+
     init() {
         pill = Self.panel(Pill(s: state)); pill.ignoresMouseEvents = true // the agent clicks straight through it
         marks = Self.panel(Color.clear); marks.ignoresMouseEvents = true
@@ -204,12 +219,13 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
         clear = w; DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
     }
 
-    func confirm(_ reason: String, say: String?) async -> Bool {
+    func confirm(_ reason: String, voice: Bool) async -> Bool {
         answer(false)
         return await withCheckedContinuation { c in
             pending = { c.resume(returning: $0) }
-            let p = Self.panel(ConfirmView(reason: reason, say: say) { [weak self] in self?.answer($0) })
-            confirmPanel = p; Self.placeAtTop(p); pill.orderOut(nil); p.orderFrontRegardless()
+            let p = Self.panel(ConfirmView(reason: reason, voice: voice) { [weak self] in self?.answer($0) })
+            confirmPanel = p; Self.placeInMiddle(p); pill.orderOut(nil); p.orderFrontRegardless()
+            NSSound(named: "Tink")?.play() // heard even when the eyes are elsewhere
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak p] in if let p, self?.confirmPanel === p { self?.answer(false) } }
         }
     }

@@ -4,9 +4,15 @@ import Carbon.HIToolbox
 import FreehandCore
 import FreehandMac
 
+/// Whether something heard is meant for Freehand. Naming a terminal session settles it without the model.
+func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?, _ said: String?, _ partial: Bool) async -> Heard {
+    if doing == nil, let s = await desktop.scene(), let h = Quick.judge(text, s, partial: partial) { return h }
+    return await gate.classify(text, doing: doing, assistantSaid: said, partial: partial)
+}
+
 @MainActor final class App: NSObject, NSApplicationDelegate {
     let overlay = Overlay(), desktop = MacDesktop(), monitor = TakeoverMonitor(), listener = Listener(), ollama = OllamaServer(), gate = Gate(), transcriber = Transcriber()
-    lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate] in await gate.classify($0, doing: $1, assistantSaid: $2, partial: $3) })
+    lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate, desktop] in await judge(gate, desktop, $0, $1, $2, $3) })
     var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
     var live = false, busy = false, idle: Timer?, lastUseful = Date()
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
@@ -21,7 +27,8 @@ import FreehandMac
         if let local = env["FREEHAND_LOCAL_URL"].flatMap(URL.init(string:)) {
             agent = Agent(desktop: desktop, ui: Bridge(app: self)) { LocalClient(url: local) { screen.map.image } }
         } else {
-            agent = Agent(desktop: desktop, ui: Bridge(app: self), model: env["FREEHAND_MODEL"] ?? "gpt-6.1-terra", effort: env["FREEHAND_EFFORT"] ?? "low")
+            let model = env["FREEHAND_MODEL"] ?? "gpt-6.1-terra"
+            agent = Agent(desktop: desktop, ui: Bridge(app: self), model: model, effort: env["FREEHAND_EFFORT"] ?? "low")
         }
         desktop.onHighlight = { r, t in DispatchQueue.main.async { self.overlay.highlight(r, t) } }
         desktop.onSay = { t in DispatchQueue.main.async { self.overlay.write(t) } }
@@ -34,7 +41,7 @@ import FreehandMac
         talk.onCue = { [weak self] c in await self?.cue(c) }
         listener.onPartial = { talk.feed($0, final: false) }
         listener.onPhrase = { talk.feed($0, final: true, cut: $1) }
-        listener.onSpeech = { on in DispatchQueue.main.async { self.talking = on; self.lastSpeech = Date(); if on { self.phraseBegan = Date() } }; if on { Task { if await self.live { try? await self.desktop.screen.begin() } } } } // capture is ready before the sentence ends
+        listener.onSpeech = { on in DispatchQueue.main.async { self.talking = on; self.lastSpeech = Date(); if on { self.phraseBegan = Date() } }; if on { Task { if await self.live { try? await self.desktop.screen.begin(); if await !self.busy { await self.agent.prepare() } } } } } // capture is ready before the sentence ends
         let flag = agent.stopFlag
         monitor.onTakeover = { why in
             flag.set() // halts input immediately, before anything else is scheduled
@@ -154,12 +161,12 @@ import FreehandMac
             var t = text
             if !first { t += "\n(Continues the same sentence. All of it: \"\(whole)\". Earlier parts are already with you.)" }
             else if more { t += "\n(Heard so far; the user is still talking and may add to this.)" }
-            asked = whole.hasSuffix("?"); begin(t, shown: whole)
+            asked = whole.hasSuffix("?"); begin(t, shown: whole, whole: first ? nil : whole)
         case .more(let s, let dictation):
             lastUseful = Date(); pieces += 1; log("more\(dictation ? " dictation" : "")")
             if overlay.isConfirming { tooEarly = true; overlay.answer(false) } // asked too soon: there is more to add first
             begin(s + (dictation ? "\n(The user went on after a pause. Most likely this is more of the text they are dictating: type it word for word after what you typed, in the same place, with a space between. Do not retype anything. If sending was part of the request, send once the text is complete. If this is clearly a new command, do that instead; if it is clearly meant for someone else, ignore it.)"
-                                  : "\n(The same sentence goes on.)"), shown: s)
+                                  : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
         case .chat(let s):
             lastUseful = Date(); asked = true; log("question")
             begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If it is plainly text for the app they are using, such as a prompt for a coding agent in front, type it there instead.)", shown: s)
@@ -182,14 +189,14 @@ import FreehandMac
         guard monitor.isLive else { overlay.show(.error, "Can’t watch for Esc, so I won’t start", "Re-add Freehand under Accessibility", hideAfter: 8); if oneShot != nil { exit(2) }; return false }
         return true
     }
-    func begin(_ text: String, shown: String? = nil) {
+    func begin(_ text: String, shown: String? = nil, dictation: Bool = false, whole: String? = nil) {
         guard ready() else { return }
         if overlay.isConfirming { Task { await agent.submit(text) }; return } // passed on; approving takes a clear yes (Gate.reply), ⌃⌥Y or the button
         if !busy { overlay.clearNote(); tokens = (0, 0, 0); t0 = Date(); doing = "thinking" }
         request = shown ?? text; busy = true
         overlay.show(.busy, request, "Thinking   ·   Esc to stop")
         monitor.arm(true)
-        Task { await agent.submit(text) }
+        Task { await agent.submit(text, dictation: dictation, whole: whole) }
     }
     func stop() {
         overlay.answer(false); monitor.arm(false)
@@ -233,7 +240,7 @@ import FreehandMac
         if ProcessInfo.processInfo.environment["FREEHAND_AUTO_DENY"] != nil { return false }
         monitor.arm(false, escape: true) // moving the mouse to the buttons is not a takeover; Esc still stops
         question = (reason, Date())
-        let yes = await overlay.confirm(reason, say: live ? Gate.suggestion(for: reason) : nil)
+        let yes = await overlay.confirm(reason, voice: live)
         question = nil
         monitor.arm(!agent.stopFlag.isSet)
         if tooEarly { tooEarly = false; return nil }

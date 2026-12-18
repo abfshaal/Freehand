@@ -39,7 +39,7 @@ public enum Safety {
     }
 
     public static func assess(_ a: Action, _ c: SafetyContext) -> Verdict {
-        let touches: Set<Action.Kind> = [.click, .drag, .type, .key, .menu, .press, .setValue, .clipboardGet]
+        let touches: Set<Action.Kind> = [.click, .drag, .type, .key, .menu, .press, .setValue, .clipboardGet, .session]
         if touches.contains(a.kind), secretApps.contains(c.bundleID) { return .block("\(c.appName) holds passwords, so Freehand stays out of it") }
         if [.type, .setValue].contains(a.kind), c.secureField { return .block("That is a password field. Please type it yourself") }
         if a.kind == .applescript { return .confirm("Run this AppleScript?\n\(a.text ?? "")") }
@@ -68,6 +68,8 @@ public enum Safety {
                 if terminals.contains(c.bundleID) { return .confirm("Run this command in \(c.appName)?\n\(a.text!.prefix(300))") }
                 if chats.contains(c.bundleID) { return .confirm("Send this in \(c.appName)?\n\(a.text!.prefix(300))") }
             }
+        case .session:
+            if (a.text ?? "").contains(where: \.isNewline) { return .confirm("Run this in \(a.element ?? "the terminal")?\n\(a.text!.prefix(300))") }
         case .openURL:
             let scheme = URL(string: a.text ?? "")?.scheme?.lowercased()
             if let scheme, !["http", "https"].contains(scheme) { return .confirm("Open this \(scheme) link?\n\(a.text!.prefix(200))") }

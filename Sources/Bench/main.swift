@@ -55,7 +55,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         case .highlight: highlights += 1; return "ok"
         case .say: notes.append(a.text!); return "ok"
         case .wait: try await Task.sleep(for: .seconds(min(5, max(0, a.value ?? 0.5)))); return "ok"
-        case .move, .window, .media, .setVolume: return "ok"
+        case .move, .window, .media, .setVolume, .session: return "ok"
         }
     }
     nonisolated func settle(brief: Bool) async { try? await Task.sleep(for: .milliseconds(brief ? 10 : 60)) }
@@ -122,6 +122,9 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
         if !session || id == all[0]["id"] as? String { await js0(sim, id); await agent.reset() }
         run.clear(); sim.highlights = 0; sim.notes = []; run.deny = t["deny"] as? Bool ?? false
         do { try await agent.warmUp() } catch { print("cannot start: \(error.localizedDescription)"); exit(1) }
+        if let s = opt("--speak").flatMap(Double.init) { // as in a live conversation: the request is known this long after the user starts to speak
+            let began = Date(); await agent.prepare(); try? await Task.sleep(for: .seconds(max(0, s - Date().timeIntervalSince(began))))
+        }
         let t0 = Date(), say = t["say"] as! [String]; var last = Date()
         func done() -> Bool { run.ended.map { Date().timeIntervalSince($0) > 0.7 } ?? false }
         await agent.submit(say[0].hasPrefix("dict:") ? say[0].dropFirst(5) + goesOn : say[0])

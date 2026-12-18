@@ -21,7 +21,10 @@ public protocol Desktop: Sendable {
     func screenshot(region: CGRect?) async throws -> Data
     func readUI(query: String?) async -> String
     func situation() async -> String
+    /// For requests that need no model. nil: always ask the model.
+    func scene() async -> Scene?
 }
+extension Desktop { public func scene() async -> Scene? { nil } }
 
 public protocol AgentUI: Sendable {
     func show(_ event: AgentEvent)
@@ -63,7 +66,11 @@ public actor Agent {
     private var context = 0 // size of the conversation at the last call
     private let limit: Int // above this, the next request gets a new conversation that starts from notes
     private var past: [Past] = [], task: Past?, unread = false // unread: this conversation has not been given the notes yet
-    private var queued: [String] = [] // said before the model had even started
+    private var queued: [(text: String, dictation: Bool, whole: String?)] = [] // said before the model had even started
+    private var typedInto: String?   // the terminal session that quick dictation goes to
+    private var wasQuick = false     // the last request needed no model
+    private var untold = 0           // requests finished without the model, which it has not heard about yet
+    private var primed: (shot: Data, at: Date)?, priming = false // a screenshot the local model is already reading
     private var stale: String? // a turn that ended before its ending was announced
     public nonisolated let stopFlag = StopFlag()
 
@@ -101,21 +108,24 @@ public actor Agent {
             codex = c
         }
         if threadID == nil {
+            let sessions = await desktop.scene()?.sessions.isEmpty == false
             let r = try await codex!.request("thread/start", [
                 "model": model, "serviceTier": "priority", "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never",
-                "environments": [Any](), "baseInstructions": Tools.instructions, "dynamicTools": Tools.specs,
+                "environments": [Any](), "baseInstructions": Tools.instructions, "dynamicTools": Tools.specs(sessions: sessions),
             ])
             threadID = (r["thread"] as? [String: Any])?["id"] as? String
             if threadID == nil { throw CodexError(message: "codex did not open a conversation") }
-            context = 0; unread = true
+            context = 0; unread = true; primed = nil
+            if codex!.primes, let id = threadID { Task { [codex] in _ = try? await codex?.request("turn/prime", ["threadId": id]) } } // reads the instructions once, ahead of the first request
         }
     }
 
     /// A new request, or a correction if one is already running.
-    public func submit(_ text: String) async {
+    /// whole: the sentence so far, if text is only the rest of a sentence that is already under way.
+    public func submit(_ text: String, dictation: Bool = false, whole: String? = nil) async {
         do {
             if working, !stopFlag.isSet {
-                guard let t = turnID else { queued.append(text); return }
+                guard let t = turnID else { queued.append((text, dictation, whole)); return }
                 // Fails if the task finished a moment ago; then this becomes a new request.
                 if await steer(text, t) { task?.said.append(text); return }
                 if stopFlag.isSet { return }
@@ -124,28 +134,75 @@ public actor Agent {
             endTask(reply) // only if its ending was never announced
             working = true; queued = []; reply = ""; declined = false; turnID = nil
             stopFlag.clear(); ui.show(.thinking)
-            if Date().timeIntervalSince(lastUse) > 600 { if lastUse != .distantPast { threadID = nil; past = [] } }
-            compact()
+            freshen()
             lastUse = Date(); task = Past(said: [text])
+            // "Go to freefall" may already be done when "session and type …" follows. Going there again does no harm, so take the sentence as one.
+            if await quick(wasQuick ? whole ?? text : text, dictation: dictation) { wasQuick = true; return await drain() }
+            if stopFlag.isSet { return }
+            typedInto = nil; wasQuick = false
             async let shot = desktop.screenshot(region: nil)
             async let now = desktop.situation()
             try await warmUp()
             await noteFront()
             ui.show(.trace(await now))
-            let notes = unread ? Past.digest(past) : ""
-            let input = [Self.text("\(notes)\(text)\n\n[\(await now)]"), ["type": "image", "url": Self.dataURL(try await shot)]]
+            let notes = Past.digest(unread ? past : past.suffix(untold))
+            var image = try await shot
+            // The model has already read the earlier picture; if nothing has changed since, using it again saves seconds.
+            if let p = primed, Date().timeIntervalSince(p.at) < 20, LocalClient.same(Self.dataURL(p.shot), Self.dataURL(image), by: 24) { image = p.shot }
+            primed = nil
+            let input = [Self.text("\(notes)\(text)\n\n[\(await now)]"), ["type": "image", "url": Self.dataURL(image)]]
             if stopFlag.isSet { working = false; return }
             let r = try await codex!.request("turn/start", ["threadId": threadID!, "effort": effort, "input": input])
-            unread = false
+            unread = false; untold = 0
             let id = (r["turn"] as? [String: Any])?["id"] as? String
             if working { turnID = id }
             if stopFlag.isSet, let id { await interrupt(id); return }
-            let waiting = queued; queued = []
-            if !waiting.isEmpty { await submit(waiting.joined(separator: "\n")) }
+            await drain()
         } catch {
             working = false; turnID = nil; queued = []
             ui.show(.failed(error.localizedDescription))
         }
+    }
+
+    private func drain() async {
+        let waiting = queued; queued = []
+        if !waiting.isEmpty { await submit(waiting.map(\.text).joined(separator: "\n"), dictation: waiting.allSatisfy(\.dictation), whole: waiting.last?.whole) }
+    }
+    /// After a long break, or once the conversation is long, the next request starts a new one.
+    private func freshen() {
+        if Date().timeIntervalSince(lastUse) > 600, lastUse != .distantPast { threadID = nil; past = []; typedInto = nil; untold = 0; lastUse = Date() }
+        compact()
+    }
+
+    /// Call when the user starts to speak. A local model spends most of each step reading the screenshot, so it can do that while they talk.
+    /// Only for a server the user runs: nothing goes to a cloud model before a request is meant for it.
+    public func prepare() async {
+        guard !working, !priming, codex?.primes == true else { return }
+        priming = true; defer { priming = false }
+        freshen()
+        guard (try? await warmUp()) != nil, let shot = try? await desktop.screenshot(region: nil), !working, let threadID, let codex else { return }
+        primed = (shot, Date())
+        Task { _ = try? await codex.request("turn/prime", ["threadId": threadID, "url": Self.dataURL(shot)]) }
+    }
+
+    /// Does a request without the model if it can only mean one thing (Quick). The same safety checks apply. false: ask the model.
+    private func quick(_ text: String, dictation: Bool) async -> Bool {
+        guard let scene = await desktop.scene() else { return false }
+        let said = String(text.prefix { !$0.isNewline }) // Freehand's own hints start on a new line
+        var found = Quick.plan(said, scene, continuing: dictation, typedInto: typedInto)
+        if found == nil, !dictation, !scene.terminal, let name = Quick.clickTarget(said), let a = Quick.control(name, in: await desktop.readUI(query: name)) { found = Quick.Plan([a], "") }
+        guard let plan = found, !stopFlag.isSet else { return false }
+        await noteFront()
+        let (log, ok) = await runBatch(plan.actions)
+        if stopFlag.isSet { return true }
+        let typed = plan.actions.contains { $0.text != nil && $0.kind == .session }
+        // A click or a key that did not work out is worth another try with the model. Text for a terminal is not: it could land in the wrong place, or twice.
+        if !ok, !typed, !declined, !log.contains("BLOCKED") { task?.did = []; return false }
+        ui.show(.trace("quick: \(log)"))
+        typedInto = ok && !plan.reply.hasPrefix("Sent") ? (typed ? plan.session : typedInto == plan.session ? typedInto : nil) : nil
+        let end = ok ? plan.reply : LocalClient.problem(log) ?? "Not done"
+        working = false; lastUse = Date(); untold += 1; endTask(end); ui.show(.done(end))
+        return true
     }
 
     /// Every call sends the whole conversation again, with every old screenshot. Once it is long, go on in a new one that starts from short notes.
@@ -172,7 +229,7 @@ public actor Agent {
         if let t = turnID { await interrupt(t) }
     }
 
-    public func reset() async { await stop(); threadID = nil; past = []; task = nil; try? await warmUp() }
+    public func reset() async { await stop(); threadID = nil; past = []; task = nil; typedInto = nil; untold = 0; try? await warmUp() }
     public func shutdown() { codex?.terminate(); codex = nil; threadID = nil }
 
     private func interrupt(_ turn: String) async {
@@ -249,7 +306,10 @@ public actor Agent {
         } catch { return Self.result("\(error)", ok: false) }
     }
 
-    private func noteFront() async { seenApp = await desktop.context(for: Action(.wait)).appName }
+    private func noteFront() async {
+        let c = await desktop.context(for: Action(.wait))
+        seenApp = c.appName
+    }
 
     private func runBatch(_ actions: [Action]) async -> (String, Bool) {
         var log: [String] = []
@@ -257,7 +317,7 @@ public actor Agent {
             if stopFlag.isSet { break }
             // Checked just before each action, because earlier ones change what is in front.
             let ctx = await desktop.context(for: a)
-            let inputs: Set<Action.Kind> = [.click, .drag, .scroll, .type, .key, .press, .setValue, .menu, .window]
+            let inputs: Set<Action.Kind> = [.click, .drag, .scroll, .type, .key, .press, .setValue, .menu, .window, .session]
             if let onlyApp, inputs.contains(a.kind) ? ctx.appName != onlyApp : ![.wait, .say, .highlight].contains(a.kind) {
                 return ((log + ["\(i + 1). BLOCKED: test run is limited to \(onlyApp), but this would hit \(ctx.appName)"]).joined(separator: "\n"), false)
             }
@@ -280,7 +340,7 @@ public actor Agent {
                 log.append("\(i + 1). \(a.kind.rawValue): \(try await desktop.perform(a, stop: stopFlag))\(Self.target(a, ctx))")
                 if let s = Self.note(a, ctx) { task?.did.append(s) }
                 // Menus and popups swallow clicks while they animate away.
-                if i < actions.count - 1, [.click, .drag, .key, .press, .menu, .setValue, .window].contains(a.kind) { await desktop.settle(brief: true) }
+                if i < actions.count - 1, [.click, .drag, .key, .press, .menu, .setValue, .window, .session].contains(a.kind) { await desktop.settle(brief: true) }
             }
             catch { return ((log + ["\(i + 1). \(a.kind.rawValue) FAILED: \(error). Remaining actions skipped."]).joined(separator: "\n"), false) }
         }
@@ -304,6 +364,7 @@ public actor Agent {
         case .key: return "pressed \(a.keys!)\(app)"
         case .say: return "told the user \"\(Past.clip(a.text!, 200))\""
         case .applescript: return "ran an AppleScript"
+        case .session: return a.text.map { "typed \"\(Past.clip($0, 400))\" in the terminal session \(a.element!)" } ?? "showed the terminal session \(a.element!)"
         case .clipboardSet: return "copied \"\(Past.clip(a.text!, 100))\""
         case .menu, .openApp, .openURL, .openPath, .window, .media, .setVolume: return a.summary
         case .wait, .move, .scroll, .highlight, .clipboardGet: return nil

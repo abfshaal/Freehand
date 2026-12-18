@@ -4,6 +4,7 @@ import FreehandCore
 
 public final class MacDesktop: Desktop, @unchecked Sendable {
     public let screen = Screen()
+    private let tuios = Tuios()
     public var onHighlight: ((CGRect, String?) -> Void)?
     public var onSay: ((String) -> Void)?
     /// Moves Freehand's own pointer, drawn on screen: where (top-left origin), what it is doing, travel time, and whether it clicks on arrival.
@@ -30,9 +31,48 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
 
     public func situation() async -> String {
         wake()
+        let names = tuios.sessions(), list = names.isEmpty ? "" : " Terminal sessions: \(names.map(\.name).joined(separator: ", ")). On screen: \(names.first(where: \.shown)?.name ?? "none")."
         let m = screen.map, title = frontWindow()?.string(kAXTitleAttribute) ?? ""
         let c = CGEvent(source: nil)?.location ?? .zero, p = m.toImage(CGRect(origin: c, size: .zero)).origin
-        return "Front app: \(front?.localizedName ?? "none"). Window: \(title.prefix(120)). Cursor at \(Int(p.x)),\(Int(p.y)). Screenshot is \(Int(m.image.width))x\(Int(m.image.height)). Local time: \(Date().formatted(date: .complete, time: .shortened))"
+        return "Front app: \(front?.localizedName ?? "none"). Window: \(title.prefix(120)). Cursor at \(Int(p.x)),\(Int(p.y)). Screenshot is \(Int(m.image.width))x\(Int(m.image.height)). Local time: \(Date().formatted(date: .complete, time: .shortened)).\(list)"
+    }
+
+    static let browsers: Set<String> = ["com.apple.Safari", "com.google.Chrome", "company.thebrowser.Browser", "company.thebrowser.dia", "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox"]
+    public func scene() async -> Scene? {
+        var s = Scene(); guard let f = front else { return nil }
+        s.app = f.localizedName ?? ""; s.bundleID = f.bundleIdentifier ?? ""; s.browser = Self.browsers.contains(s.bundleID)
+        s.sessions = tuios.sessions(); s.apps = Self.appNames.names
+        if !s.sessions.isEmpty { s.terminal = tuios.host()?.processIdentifier == f.processIdentifier }
+        if let r = frontWindow()?.frame?.intersection(CGDisplayBounds(CGMainDisplayID())), !r.isEmpty { let p = screen.map.toImage(r); s.centre = CGPoint(x: p.midX, y: p.midY) }
+        return s
+    }
+    private final class AppNames: @unchecked Sendable {
+        private let lock = NSLock(); private var all: Set<String> = [], read = Date.distantPast
+        var names: Set<String> { lock.withLock { if Date().timeIntervalSince(read) > 300 { all = Set(MacDesktop.installed().map { $0.deletingPathExtension().lastPathComponent.lowercased() }); read = Date() }; return all } }
+    }
+    private static let appNames = AppNames()
+
+    /// Straight to a named terminal session, without looking for it on screen.
+    private func session(_ name: String, _ text: String?, _ stop: StopFlag) async throws -> String {
+        let all = tuios.sessions()
+        guard let s = all.first(where: { $0.name == name }) ?? Quick.find(name.split(separator: " ").map { $0.lowercased() }, in: all)?.session else {
+            throw CodexError(message: "no session called \(name). There are: \(all.map(\.name).joined(separator: ", "))")
+        }
+        guard let host = tuios.host() else { throw CodexError(message: "TUIOS is not open in a window") }
+        if !s.shown { try tuios.show(s.name) }
+        let pane = try tuios.pane(s.name); try tuios.focus(pane, in: s.name)
+        if front?.processIdentifier != host.processIdentifier {
+            host.activate()
+            let end = Date().addingTimeInterval(1.5)
+            while front?.processIdentifier != host.processIdentifier { if Date() > end { throw CodexError(message: "\(host.localizedName ?? "the terminal") did not come to the front") }; try await pause(0.01, stop) }
+        }
+        let who = pane.agent.isEmpty ? "" : " (\(pane.agent), \(pane.state.replacingOccurrences(of: "_", with: " ")))"
+        guard let text else { return "\(s.name) is on screen\(who)" }
+        // What is typed now would answer the question that the agent is asking.
+        if pane.state == "needs_input" { throw CodexError(message: "\(s.name) is waiting for your answer to a question, so nothing was typed") }
+        if stop.isSet { throw Stopped() }
+        try tuios.type(text, into: pane, in: s.name)
+        return "typed in \(s.name)\(who), not sent"
     }
 
     /// Chromium and Electron apps expose their controls only when asked.
@@ -95,6 +135,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         case .click, .drag: target = AXNode.at(screen.map.toScreen(a.toX ?? a.x!, a.toY ?? a.y!))?.control
         case .press, .setValue: target = element(a.element)
         case .type, .key: target = front.flatMap { AXNode.app($0.processIdentifier).node(kAXFocusedUIElementAttribute) }
+        case .session: if let h = tuios.host() { c.bundleID = h.bundleIdentifier ?? ""; c.appName = h.localizedName ?? "" }
         default: break
         }
         if let t = target {
@@ -260,6 +301,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             let x = a.width == nil ? a.x! - 30 : a.x!, y = a.height == nil ? a.y! - 30 : a.y!
             let p = m.toScreen(x, y), q = m.toScreen(x + w, y + h)
             onHighlight?(CGRect(x: p.x, y: p.y, width: q.x - p.x, height: q.y - p.y), a.text)
+        case .session: return try await session(a.element!, a.text, stop)
         case .say: onSay?(a.text!)
         case .wait: try await pause(min(5, max(0, a.value ?? 0.5)), stop)
         }
@@ -271,9 +313,8 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         while Date() < end { if stop.isSet { throw Stopped() }; try await Task.sleep(for: .milliseconds(20)) }
     }
 
-    static func findApp(_ name: String) -> URL? {
-        let fm = FileManager.default, want = name.lowercased().replacingOccurrences(of: ".app", with: "")
-        if let r = NSWorkspace.shared.runningApplications.first(where: { $0.activationPolicy == .regular && $0.localizedName?.lowercased() == want }) { return r.bundleURL }
+    static func installed() -> [URL] {
+        let fm = FileManager.default
         var all: [URL] = [URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")]
         for d in ["/Applications", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"] {
             for u in (try? fm.contentsOfDirectory(at: URL(fileURLWithPath: d), includingPropertiesForKeys: nil)) ?? [] {
@@ -281,6 +322,12 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
                 else if u.hasDirectoryPath { all += ((try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "app" } }
             }
         }
+        return all
+    }
+    static func findApp(_ name: String) -> URL? {
+        let want = name.lowercased().replacingOccurrences(of: ".app", with: "")
+        if let r = NSWorkspace.shared.runningApplications.first(where: { $0.activationPolicy == .regular && $0.localizedName?.lowercased() == want }) { return r.bundleURL }
+        let all = installed()
         func n(_ u: URL) -> String { u.deletingPathExtension().lastPathComponent.lowercased() }
         return all.first { n($0) == want } ?? all.first { n($0).hasPrefix(want) } ?? all.first { n($0).contains(want) }
     }

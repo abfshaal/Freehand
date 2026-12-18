@@ -231,14 +231,9 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(u.asked.count, 2, "it may be asked again later"); XCTAssertTrue(d.done.isEmpty)
     }
     func testSpokenApproval() {
-        let send = "Send this message in WhatsApp?", del = "Use “Delete” in Mail?"
-        for s in ["Send.", "Send it.", "Yes, send it please.", "Yes.", "Go ahead.", "Press enter.", "Okay, send the message."] { XCTAssertEqual(Gate.reply(s, to: send), true, s) }
-        for s in ["No.", "Not yet.", "Don’t send it."] { XCTAssertEqual(Gate.reply(s, to: send), false, s) }
-        for s in ["Okay.", "Yeah.", "Um", "", "Send it to Sam instead.", "No, make it shorter.", "I will send it tomorrow.", "Delete it."] { XCTAssertNil(Gate.reply(s, to: send), s) }
-        XCTAssertNil(Gate.reply("Send it.", to: del)); XCTAssertEqual(Gate.reply("Delete it.", to: del), true)
-        XCTAssertNil(Gate.reply("Send.", to: "Run this AppleScript?\nsend the message"), "content below the question does not count")
-        XCTAssertEqual(Gate.reply("Send.", to: Safety.assess(act(["type": "key", "keys": "return"]), SafetyContext(bundleID: "com.apple.Terminal", appName: "Terminal")).question), true)
-        XCTAssertEqual(Gate.suggestion(for: send), "send"); XCTAssertEqual(Gate.suggestion(for: del), "yes")
+        for s in ["Yes.", "yes", "Yes, please.", "Yes yes."] { XCTAssertEqual(Gate.reply(s), true, s) }
+        for s in ["Cancel.", "cancel", "Cancel, please.", "No.", "no", "No, thank you."] { XCTAssertEqual(Gate.reply(s), false, s) }
+        for s in ["Send.", "Send it.", "Yes, send it.", "Go ahead.", "Delete it.", "Okay.", "Yeah.", "Um", "", "Please.", "No, make it shorter.", "Yes, no."] { XCTAssertNil(Gate.reply(s), s) }
     }
     func testAnswersTheQuestionOnScreenEvenWhileDictating() async {
         nonisolated(unsafe) var cues: [Cue] = [], open: String?
@@ -247,9 +242,9 @@ final class CoreTests: XCTestCase {
         c.question = { open }; c.status = { (open == nil ? nil : "x", nil) }
         await c.take("Type hello.", final: true)
         open = "Send this message in WhatsApp?"
-        await c.take("Go ahead", final: false); await c.take("Go ahead", final: false); await c.take("Go ahead.", final: true)
+        await c.take("Yes", final: false); await c.take("Yes", final: false); await c.take("Yes.", final: true)
         open = nil
-        await c.take("Send.", final: true)
+        await c.take("Yes.", final: true)
         XCTAssertEqual(cues, [.request("Type hello.", whole: "Type hello.", first: true, more: false), .answer(true), .ignored])
     }
     func testJoiningPhrases() {

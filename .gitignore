@@ -1,3 +1,6 @@
 .build/
 dist/
 .DS_Store
+# Test results can show what was on screen
+*.jsonl
+recordings/

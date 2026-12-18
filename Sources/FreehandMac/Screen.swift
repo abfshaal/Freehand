@@ -47,7 +47,16 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     public func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of type: SCStreamOutputType) {
         guard let info = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
               let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete, let px = b.imageBuffer else { return }
-        lock.withLock { latest = px; lastChange = Date() } // "complete" frames only arrive when something changed
+        // "complete" frames only arrive when something changed. A spinner or a blinking cursor never stops, so a small spot does not count as the screen changing.
+        let full = Double(CVPixelBufferGetWidth(px) * CVPixelBufferGetHeight(px)), rects = info[.dirtyRects] as? [Any]
+        let changed = rects.map { $0.reduce(0.0) { $0 + Self.area($1, full) } } ?? full
+        lock.withLock { latest = px; if changed > full * 0.004 { lastChange = Date() } }
+    }
+
+    private static func area(_ r: Any, _ full: Double) -> Double {
+        if let v = r as? NSValue, !(r is NSNumber) { return v.rectValue.width * v.rectValue.height }
+        if CFGetTypeID(r as CFTypeRef) == CFDictionaryGetTypeID(), let c = CGRect(dictionaryRepresentation: r as! CFDictionary) { return c.width * c.height }
+        return full
     }
 
     /// Wait until the screen stops changing, but never long.

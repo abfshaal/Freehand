@@ -61,32 +61,15 @@ public struct Gate: Sendable {
         let p = plain(s)
         return p.split(separator: " ").count <= 6 && ["send it", "send that", "send this", "send the message", "press enter", "press return", "hit enter", "hit return", "submit", "run it", "that's it", "that's all", "i'm done", "delete that", "undo that", "clear that"].contains { (" " + p + " ").contains(" " + $0 + " ") }
     }
-    /// Saying one of these approves a step only if the question names that kind of step, so "send" can never approve a delete.
-    /// "deleted" is how the speech model often hears "delete it".
-    static let approvals: [(say: Set<String>, asks: Set<String>)] = [
-        (["send", "submit", "post", "publish", "reply", "enter", "press enter", "hit enter", "press return", "hit return"], ["send", "submit", "post", "publish", "reply", "command"]),
-        (["run"], ["run"]), (["open"], ["open"]),
-        (["delete", "deleted", "remove", "erase", "trash"], ["delete", "remove", "erase", "trash"]),
-        (["buy", "pay", "purchase", "order"], ["buy", "pay", "purchase", "order", "checkout", "check out"]),
-    ]
-    /// Only the first line of a question says what will happen; below it is content, which could hold any word.
-    private static func asks(_ question: String, _ words: Set<String>) -> Bool {
-        let q = " " + plain(String(question.prefix { !$0.isNewline })) + " "
-        return words.contains { q.contains(" " + $0 + " ") }
+    /// A spoken answer to "Freehand needs your OK": only "yes", or "cancel" or "no", alone or with a word like "please". Never left to a model: nil is not an answer.
+    public static func reply(_ text: String) -> Bool? {
+        let polite: Set<String> = ["please", "thanks", "thank", "you", "freehand"]
+        switch Set(plain(text).split(separator: " ").map(String.init)).subtracting(polite) {
+        case ["yes"]: return true
+        case ["cancel"], ["no"]: return false
+        default: return nil
+        }
     }
-    /// A spoken answer to "Freehand needs your OK". Whole phrases only, and never left to a model: nil is not an answer.
-    public static func reply(_ text: String, to question: String) -> Bool? {
-        let polite: Set<String> = ["yes", "yep", "yeah", "okay", "ok", "please", "now", "just", "thanks", "freehand"]
-        let all = plain(text).split(separator: " ").map(String.init), w = all.filter { !polite.contains($0) }
-        if w.isEmpty { return all.contains("yes") || all.contains("yep") ? true : nil } // "okay" and "yeah" are said to everyone
-        var p = w.joined(separator: " ")
-        if ["no", "nope", "no don't", "not yet", "don't send", "don't send it", "no don't send it", "don't allow", "don't allow it"].contains(p) { return false }
-        if ["go ahead", "do it", "go for it", "allow", "allow it", "allow once", "approve", "approve it", "approved", "confirm", "confirm it", "confirmed"].contains(p) { return true }
-        for end in [" it", " that", " this", " the message", " the email"] where p.hasSuffix(end) { p.removeLast(end.count); break }
-        return approvals.contains { $0.say.contains(p) && asks(question, $0.asks) } ? true : nil
-    }
-    /// The word to suggest for approving this question.
-    public static func suggestion(for question: String) -> String { asks(question, approvals[0].asks) ? "send" : "yes" }
     static func isPadding(_ s: String) -> Bool { plain(s).split(separator: " ").allSatisfy { ["please", "for", "me", "now", "thanks", "thank", "you", "yeah", "okay", "ok", "um", "uh"].contains($0) } }
     static let stops: Set<String> = ["stop", "stop it", "stop that", "stop stop", "cancel", "cancel that", "wait stop", "no stop", "hold on", "wait wait", "wait wait hold on",
                                      "never mind", "nevermind", "don't", "no don't", "no don't do that", "freehand stop", "abort"]

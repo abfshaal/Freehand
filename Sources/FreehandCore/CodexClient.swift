@@ -15,7 +15,10 @@ public protocol Backend: AnyObject, Sendable {
     func start(cwd: URL) async throws
     func request(_ method: String, _ params: [String: Any]) async throws -> [String: Any]
     func terminate()
+    /// The model runs on the user's own server and can read a screenshot ahead of the request.
+    var primes: Bool { get }
 }
+extension Backend { public var primes: Bool { false } }
 
 /// Talks to the official codex binary over its app-server protocol (JSON lines on stdio).
 /// Codex owns the ChatGPT sign-in. Freehand never reads or stores the token.

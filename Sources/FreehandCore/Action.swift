@@ -7,7 +7,7 @@ public struct Action: Equatable, Sendable {
         case openApp = "open_app", openURL = "open_url", openPath = "open_path"
         case menu, press, setValue = "set_value", window, media, setVolume = "set_volume"
         case clipboardSet = "clipboard_set", clipboardGet = "clipboard_get"
-        case applescript, highlight, say, wait
+        case applescript, highlight, say, wait, session
     }
     public var kind: Kind
     public var x: Double?, y: Double?, toX: Double?, toY: Double?
@@ -56,6 +56,7 @@ public struct Action: Equatable, Sendable {
         case .window, .media: try need(a.op != nil, "op")
         case .setVolume: try need(a.value != nil, "value")
         case .highlight: try need(a.x != nil && a.y != nil, "x and y")
+        case .session: try need(a.element != nil, "element, the name of the session")
         case .clipboardGet, .wait: break
         }
         return a
@@ -72,6 +73,7 @@ public struct Action: Equatable, Sendable {
         case .menu: return path.joined(separator: " > ")
         case .press: return "press \(element!)"
         case .window, .media: return "\(kind.rawValue) \(op!)"
+        case .session: return text.map { "type \($0.count) characters in \(element!)" } ?? "show \(element!)"
         default: return kind.rawValue
         }
     }
@@ -90,6 +92,7 @@ public struct Action: Equatable, Sendable {
         case .clipboardSet: return "Copied to the clipboard"
         case .clipboardGet: return "Reading the clipboard"
         case .applescript: return "Running the script you allowed"
+        case .session: return element!
         default: return nil
         }
     }
@@ -103,11 +106,13 @@ public struct Action: Equatable, Sendable {
 
 public enum Tools {
     /// Custom tools registered with Codex. Batching is the main speed lever: one model round trip, many actions.
-    public static var specs: [[String: Any]] {
+    public static var specs: [[String: Any]] { specs(sessions: false) }
+    /// sessions: the user has named terminal sessions, so offer the action that goes straight to one.
+    public static func specs(sessions: Bool) -> [[String: Any]] {
         let n: [String: Any] = ["type": "number"], s: [String: Any] = ["type": "string"]
         let strings: [String: Any] = ["type": "array", "items": s]
         let props: [String: Any] = [
-            "type": ["type": "string", "enum": Action.Kind.allCases.map(\.rawValue)],
+            "type": ["type": "string", "enum": Action.Kind.allCases.filter { sessions || $0 != .session }.map(\.rawValue)],
             "x": n, "y": n, "to_x": n, "to_y": n, "dx": n, "dy": n, "width": n, "height": n,
             "button": ["type": "string", "enum": ["left", "right", "middle"]], "count": n, "modifiers": strings,
             "text": s, "keys": s, "element": s, "op": s, "path": strings, "value": n,
@@ -130,7 +135,7 @@ public enum Tools {
             clipboard_set{text} clipboard_get{} applescript{text: source, always confirmed by the user}
             highlight{x,y,width?,height?,text?} draws on screen to show the user something; say{text} shows them a note on screen mid-task
             wait{value: seconds, max 5}
-            """, ["actions": ["type": "array", "minItems": 1, "maxItems": 20,
+            """ + (sessions ? "\nsession{element: name, text?} shows one of the user's terminal sessions and types text there if given. Never look for a session on screen" : ""), ["actions": ["type": "array", "minItems": 1, "maxItems": 20,
                               "items": ["type": "object", "properties": props, "required": ["type"], "additionalProperties": false] as [String: Any]] as [String: Any]], ["actions"]),
             tool("look", "Get a fresh screenshot. Pass x, y, width and height to see that region at full resolution, for small text. Action coordinates always refer to the full screenshot.",
                  ["x": n, "y": n, "width": n, "height": n], []),

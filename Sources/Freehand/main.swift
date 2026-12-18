@@ -31,9 +31,9 @@ if args.count == 3, args[1] == "--mic-check" { // counts sound only; nothing is 
 if args.count == 3, args[1] == "--hear" { // plays a recording at normal speed and prints what live mode would do, and when
     Task {
         do {
-            let t = Transcriber(), l = Listener(), g = Gate(), o = OllamaServer(); try await t.load(); try await o.ensure(g); try await l.load()
+            let t = Transcriber(), l = Listener(), g = Gate(), o = OllamaServer(), d = MacDesktop(); try await t.load(); try await o.ensure(g); try await l.load()
             _ = await g.classify("open the window", doing: nil, assistantSaid: nil)
-            let c = Conversation(transcribe: { (try? await t.transcribe($0)) ?? "" }, classify: { await g.classify($0, doing: $1, assistantSaid: $2, partial: $3) })
+            let c = Conversation(transcribe: { (try? await t.transcribe($0)) ?? "" }, classify: { await judge(g, d, $0, $1, $2, $3) })
             let s = Date(); func say(_ x: String) { print(String(format: "%6.2fs  ", Date().timeIntervalSince(s)) + x) }
             c.onCue = { if case .caption = $0 { return }; say("\($0)") }
             l.onSpeech = { say($0 ? "-- speech starts" : "-- pause") }

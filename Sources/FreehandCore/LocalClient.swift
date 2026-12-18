@@ -4,6 +4,8 @@ import Foundation
 public struct LocalProfile: Sendable {
     public var pixels = false          // coordinates in screenshot pixels instead of 0-1000
     public var keep = 2, limit = 8     // at `limit` screenshots, drop back to `keep`. Dropping rarely keeps the server's prompt cache useful.
+    public var pictureFirst = false    // the screenshot comes before the request, so the server can read it while the user still speaks. Off: Inkling then thinks longer and follows the request less exactly
+    public var rules = ""              // added to the instructions
     public var body = "{}"             // merged into each request, as JSON
     public var help = LocalHelp()      // extra help for models that need it (LocalHelp.swift). Off by default.
     public init() {}
@@ -11,7 +13,7 @@ public struct LocalProfile: Sendable {
     public static func named(_ model: String) -> LocalProfile {
         var p = LocalProfile(); let m = model.lowercased(), env = ProcessInfo.processInfo.environment
         if m.contains("holo") { p.keep = 2; p.limit = 3 }
-        if m.contains("inkling") { p.pixels = true; p.limit = 6; p.body = #"{"tool_choice":"auto","chat_template_kwargs":{"reasoning_effort":"none"}}"# }
+        if m.contains("inkling") { p.pixels = true; p.limit = 6; p.rules = "- In a terminal, type what the user dictated and stop there: no return unless they said to send or run it. Then call answer at once. Never wait to see what a command or a coding agent does with it, unless the user asked what it says."; p.body = #"{"tool_choice":"auto","chat_template_kwargs":{"reasoning_effort":"none"}}"# }
         if let c = env["FREEHAND_LOCAL_COORDS"] { p.pixels = c == "pixels" }
         if let b = env["FREEHAND_LOCAL_BODY"] { p.body = b }
         p.tuneHelp(model: m, env: env)
@@ -34,6 +36,8 @@ public final class LocalClient: Backend, @unchecked Sendable {
     public var onCall: ((JSON) -> Void)?
     private let lock = NSLock()
     private var history: [JSON] = [], tools: [JSON] = [], threadID = "", steers: [String] = [], loop: Task<Void, Never>?
+    private var primer: (image: String, task: Task<Void, Never>)?
+    public let primes = true
 
     public init(url: URL, profile: LocalProfile? = nil, imageSize: @escaping @Sendable () -> CGSize) {
         self.url = url; size = imageSize; if let profile { self.profile = profile }
@@ -50,12 +54,13 @@ public final class LocalClient: Backend, @unchecked Sendable {
         switch method {
         case "thread/start":
             let id = UUID().uuidString
-            let specs = (profile.help.zoom ? Self.withTarget(Self.flatTools(pixels: profile.pixels)) : Self.flatTools(pixels: profile.pixels)) + (p["dynamicTools"] as? [JSON] ?? []).filter { $0["name"] as? String != "act" }.map { t -> JSON in
+            let sessions = String(describing: p["dynamicTools"] ?? "").contains("session{")
+            let specs = (profile.help.zoom ? Self.withTarget(Self.flatTools(pixels: profile.pixels, sessions: sessions)) : Self.flatTools(pixels: profile.pixels, sessions: sessions)) + (p["dynamicTools"] as? [JSON] ?? []).filter { $0["name"] as? String != "act" }.map { t -> JSON in
                 ["type": "function", "function": ["name": t["name"]!, "description": t["description"]!, "parameters": t["inputSchema"]!] as JSON]
             }
             let answer: JSON = ["type": "function", "function": ["name": "answer", "description": "Finish the task, or reply to the user, in one short sentence.",
                 "parameters": ["type": "object", "properties": ["content": ["type": "string"]], "required": ["content"]] as JSON] as JSON]
-            let sys = (p["baseInstructions"] as? String ?? "") + "\n- Use one tool call per action. Every reply costs the user seconds, so put all the steps you can already see into one reply; they run in order and you then get one new screenshot. For a form that means click, type, click, type and the final click in the same reply. Stop and look only when the next place to click is not on the screen yet.\n- All x, y, width and height values are integers \(profile.pixels ? "in pixels of the full screenshot, which is \(Int(size().width)) wide and \(Int(size().height)) high" : "from 0 to 1000, relative to the full screenshot").\n- Type dictated text in full: keep every word, including the first ones such as please.\n- If what the user names is not there after one good look, do not keep searching: call answer and say so.\n- One wait is enough. If the screen still looks the same, the action may already have worked: carry on.\n- Typing is not sending. In a terminal, chat or message box, press return only if the user asked to send or run it.\n- Always end with an answer that has text in it; if the user asked a question, the answer is in there.\n- Keep thinking very short. For a password, do the other steps, leave that field, and tell the user to type it.\n- When finished, call answer." + (profile.help.rules.isEmpty ? "" : "\n" + profile.help.rules)
+            let sys = (p["baseInstructions"] as? String ?? "") + "\n- Use one tool call per action. Every reply costs the user seconds, so put all the steps you can already see into one reply; they run in order and you then get one new screenshot. For a form that means click, type, click, type and the final click in the same reply. Stop and look only when the next place to click is not on the screen yet.\n- All x, y, width and height values are integers \(profile.pixels ? "in pixels of the full screenshot, which is \(Int(size().width)) wide and \(Int(size().height)) high" : "from 0 to 1000, relative to the full screenshot").\n- Type dictated text in full: keep every word, including the first ones such as please.\n- If what the user names is not there after one good look, do not keep searching: call answer and say so.\n- One wait is enough. If the screen still looks the same, the action may already have worked: carry on.\n- Typing is not sending. In a terminal, chat or message box, press return only if the user asked to send or run it.\n- Always end with an answer that has text in it; if the user asked a question, the answer is in there.\n- Keep thinking very short. For a password, do the other steps, leave that field, and tell the user to type it.\n- When finished, call answer." + (profile.rules.isEmpty ? "" : "\n" + profile.rules) + (profile.help.rules.isEmpty ? "" : "\n" + profile.help.rules)
             lock.withLock { loop?.cancel(); threadID = id; tools = specs.filter { !profile.help.without.contains(($0["function"] as? JSON)?["name"] as? String ?? "") } + [answer]; steers = []; history = [["role": "system", "content": sys]] }
             return ["thread": ["id": id]]
         case "turn/start":
@@ -63,12 +68,24 @@ public final class LocalClient: Backend, @unchecked Sendable {
             let text = input.compactMap { $0["text"] as? String }.joined(separator: "\n"), img = input.compactMap { $0["url"] as? String }.first
             let old = lock.withLock { () -> Task<Void, Never>? in defer { loop = nil }; return loop }
             old?.cancel(); await old?.value
+            lock.withLock { if let p = primer, !p.image.isEmpty, p.image != img { p.task.cancel() }; primer = nil } // reading an outdated picture would only hold this up
             request = text.components(separatedBy: "\n\n[").first ?? text; lastTyped = nil; reviewed = []
             lock.withLock {
-                history.append(Self.user(toModel(profile.help.dictation ? Self.dictationHint(text) : text), img))
+                history.append(Self.user(toModel(profile.help.dictation ? Self.dictationHint(text) : text), img, pictureFirst: profile.pictureFirst))
                 loop = Task { await self.run(turn) }
             }
             return ["turn": ["id": turn]]
+        case "turn/prime": // the start of the next request, so that the server has read it by the time the rest is known
+            let img = p["url"] as? String, id = p["threadId"] as? String
+            guard let (h, t) = lock.withLock({ () -> ([JSON], [JSON])? in
+                guard loop == nil, id == threadID else { return nil }
+                return (Self.trimmed(history + [Self.user("", profile.pictureFirst ? img : nil, pictureFirst: true)], keep: profile.keep, limit: profile.limit), tools)
+            }), let body = try? payload(h, t, ["max_tokens": 1]) else { return [:] }
+            var r = URLRequest(url: url.appendingPathComponent("chat/completions"), timeoutInterval: 60)
+            r.httpMethod = "POST"; r.setValue("application/json", forHTTPHeaderField: "Content-Type"); r.httpBody = body
+            let job = Task { _ = try? await URLSession.shared.data(for: r) }
+            lock.withLock { primer?.task.cancel(); primer = (img ?? "", job) }
+            return [:]
         case "turn/steer":
             let t = (p["input"] as? [JSON] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
             try lock.withLock { if loop == nil { throw CodexError(message: "no active turn") }; steers.append(t) }
@@ -79,7 +96,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
     }
 
     /// One simple tool per action; the nested batch format Terra uses makes small models write invalid JSON.
-    static func flatTools(pixels: Bool = false) -> [JSON] {
+    static func flatTools(pixels: Bool = false, sessions: Bool = false) -> [JSON] {
         func t(_ name: String, _ desc: String, _ req: [String: String], _ opt: [String: String] = [:]) -> JSON {
             var props: JSON = ["risk": ["type": "string", "description": "Only if this sends, posts, buys, deletes or changes an account: say which"]]
             for (k, v) in req.merging(opt, uniquingKeysWith: { a, _ in a }) {
@@ -103,7 +120,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
             t("highlight", "Point something out to the user on screen", xy, ["text": "string"]),
             t("say", "Tell the user something while you keep working", ["text": "string"]),
             t("wait", "Wait some seconds", ["value": "number"]),
-        ]
+        ] + (sessions ? [t("session", "Show one of the user's terminal sessions, by its name in the list of sessions, and type text there if given. Use this instead of looking for a session on screen", ["element": "string"], ["text": "string"])] : [])
     }
     /// llama.cpp sometimes hands back Inkling's tool call as plain text: name<|content_invoke_tool_json|>{"name":…,"args":{…}}
     static func leaked(_ s: String) -> (JSON, String)? {
@@ -137,9 +154,9 @@ public final class LocalClient: Backend, @unchecked Sendable {
         return out
     }
 
-    static func user(_ text: String, _ image: String?) -> JSON {
+    static func user(_ text: String, _ image: String?, pictureFirst: Bool = false) -> JSON {
         guard let image else { return ["role": "user", "content": text] }
-        return ["role": "user", "content": [["type": "text", "text": text + "\n<observation>\n"], ["type": "image_url", "image_url": ["url": image]], ["type": "text", "text": "\n</observation>"]]]
+        return ["role": "user", "content": [["type": "text", "text": (pictureFirst ? "" : text + "\n") + "<observation>\n"], ["type": "image_url", "image_url": ["url": image]], ["type": "text", "text": "\n</observation>" + (pictureFirst ? "\n" + text : "")]]]
     }
     /// Most open models work in 0-1000; the rest of Freehand works in screenshot pixels.
     func toPixels(_ v: Any) -> Any {
@@ -188,6 +205,13 @@ public final class LocalClient: Backend, @unchecked Sendable {
         return (j["choices"] as? [JSON])?.first?["message"] as? JSON
     }
 
+    private func payload(_ messages: [JSON], _ tools: [JSON], _ set: JSON = [:]) throws -> Data {
+        let extra = (try? JSONSerialization.jsonObject(with: Data(profile.body.utf8))) as? JSON ?? [:]
+        let base: JSON = ["model": model, "messages": messages, "tools": tools, "tool_choice": "required", "max_tokens": 2048,
+                          "temperature": 0, "chat_template_kwargs": ["enable_thinking": false], "parallel_tool_calls": true]
+        return try JSONSerialization.data(withJSONObject: base.merging(extra) { _, b in b }.merging(set) { _, b in b }, options: .sortedKeys)
+    }
+
     private func run(_ turn: String) async {
         do {
             var lastCall = "", repeats = 0, idle = 0, emptied = 0, problem: String?
@@ -202,13 +226,8 @@ public final class LocalClient: Backend, @unchecked Sendable {
                 }
                 var r = URLRequest(url: url.appendingPathComponent("chat/completions"), timeoutInterval: 90)
                 r.httpMethod = "POST"; r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                let extra = (try? JSONSerialization.jsonObject(with: Data(profile.body.utf8))) as? JSON ?? [:]
-                let base: JSON = ["model": model, "messages": msgs, "tools": t, "tool_choice": "required", "max_tokens": 2048,
-                                  "temperature": 0, "chat_template_kwargs": ["enable_thinking": false], "parallel_tool_calls": true]
-                var body = base.merging(extra) { _, b in b }
-                if finished { body["tools"] = t.filter { ($0["function"] as? JSON)?["name"] as? String == "answer" } }
-                if repeats > 0, profile.help.retryTemperature > 0 { body["temperature"] = profile.help.retryTemperature }
-                r.httpBody = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
+                r.httpBody = try payload(msgs, finished ? t.filter { ($0["function"] as? JSON)?["name"] as? String == "answer" } : t,
+                                      repeats > 0 && profile.help.retryTemperature > 0 ? ["temperature": profile.help.retryTemperature] : [:])
                 let began = Date()
                 let d: Data, x: URLResponse
                 do { (d, x) = try await URLSession.shared.data(for: r) } catch let e as URLError where e.code == .networkConnectionLost { (d, x) = try await URLSession.shared.data(for: r) } // an idle connection was closed under us

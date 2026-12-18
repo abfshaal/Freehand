@@ -52,7 +52,7 @@ extension LocalProfile {
         if let v = d["dictation"] as? Bool { help.dictation = v }; if let v = d["without"] as? [String] { help.without = Set(v) }
         if let v = d["endOnDecline"] as? Bool { help.endOnDecline = v }; if let v = d["controls"] as? Int { help.controls = v }; if let v = d["verify"] as? Int { help.verify = v }
         if let v = d["retryTemperature"] as? Double { help.retryTemperature = v }; if let v = d["rules"] as? String { help.rules = v }
-        if let v = d["keep"] as? Int { keep = v }; if let v = d["limit"] as? Int { limit = v }
+        if let v = d["pictureFirst"] as? Bool { pictureFirst = v }; if let v = d["keep"] as? Int { keep = v }; if let v = d["limit"] as? Int { limit = v }
     }
 }
 
@@ -311,10 +311,10 @@ extension LocalClient {
             : "Nothing changed on screen, so this step was not needed or cannot work. Compare the screenshot with the request: if it is already done, call answer now. Otherwise try another way."
     }
     /// Whether two screenshots look the same, ignoring the menu bar clock and a blinking cursor.
-    static func same(_ a: String, _ b: String) -> Bool {
+    static func same(_ a: String, _ b: String, by limit: Int = 40) -> Bool {
         if a == b { return true }
         guard let p = thumb(a), let q = thumb(b), p.count == q.count else { return false }
-        return !zip(p, q).dropFirst(360 * 8).contains { abs(Int($0) - Int($1)) > 40 }
+        return !zip(p, q).dropFirst(360 * 8).contains { abs(Int($0) - Int($1)) > limit }
     }
     private static func thumb(_ s: String) -> [UInt8]? {
         guard let c = s.firstIndex(of: ","), let d = Data(base64Encoded: String(s[s.index(after: c)...])), let src = CGImageSourceCreateWithData(d as CFData, nil), let i = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
