@@ -40,9 +40,9 @@ These rules look at labels, roles and app names, so they can miss something. Do 
 ## Requirements
 
 - An Apple silicon Mac with macOS 14 or later
-- [Ollama](https://ollama.com/download), for the small model that decides what you said to Freehand
+- About 3 GB of free disk space for the models Freehand downloads during setup
 - For the larger model, one of these:
-  - the [Codex CLI](https://github.com/openai/codex), signed in to your ChatGPT account
+  - a ChatGPT account whose plan includes Codex (setup downloads the [Codex CLI](https://github.com/openai/codex) for you)
   - a local model server: see [Running fully locally with open models](#running-fully-locally-with-open-models)
 
 ## Install
@@ -50,10 +50,12 @@ These rules look at labels, roles and app names, so they can miss something. Do 
 Download `Freehand-<version>.dmg` from [Releases](https://github.com/abfshaal/Freehand/releases), drag Freehand to Applications and open it. A setup window lists what is missing, with a button for each:
 
 - the Microphone, Accessibility and Screen Recording permissions (Freehand reopens itself after Screen Recording)
-- the larger model: sign in to Codex, or enter your model server's address and test it
-- the downloads: speech to text (about 0.6 GB) and the request detection model (about 2 GB, through Ollama)
+- the larger model: **Set up** downloads OpenAI's Codex into Freehand's own folder and opens your browser to sign in with ChatGPT; or enter your model server's address and test it
+- the downloads: speech to text (about 0.6 GB) and the request detection model (about 2 GB). If this Mac has no Ollama, Freehand downloads its own copy first
 
-**Setup and health check…** in the menu bar menu opens it again later, and **Start at login** keeps Freehand running.
+Nothing needs Terminal or Homebrew, and nothing is installed outside `~/Library/Application Support/Freehand`. A Codex or Ollama you already installed is used instead.
+
+**Settings…** (⌘,) in the menu bar menu has start at login, when the microphone turns itself off, update checks, the shortcuts, and privacy. **Setup and health check…** opens the setup window again.
 
 To build from source instead, with Swift 6:
 

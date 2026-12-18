@@ -44,6 +44,16 @@ if args.count == 3, args[1] == "--hear" { // plays a recording at normal speed a
     }
     RunLoop.main.run()
 }
+if args.count == 3, args[1] == "--install", let tool = ["ollama": Installer.ollama, "codex": Installer.codex][args[2]] { // what the setup window's buttons do
+    Task {
+        do {
+            var shown = -1
+            try await Installer.install(tool) { p in let n = Int(p * 10); if n != shown { shown = n; print("\(n * 10)%") } }
+            print("installed \(Installer.path(tool))"); exit(0)
+        } catch { print("error: \(error)"); exit(1) }
+    }
+    RunLoop.main.run()
+}
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = App(oneShot: args.count == 3 && args[1] == "--run" ? args[2] : nil)

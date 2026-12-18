@@ -13,13 +13,14 @@ import SwiftUI
     @Published var testing = false
     @Published var codexInstalled = false
     @Published var signingIn = false
+    @Published var codexProgress: Double?
+    @Published var codexNote: String?
     @Published var speechProgress: Double?
     @Published var speechNote: String?
     @Published var gateProgress: Double?
     @Published var gateNote: String?
     let gate: Gate, ollama: OllamaServer, transcriber: Transcriber
     let started: Preferences
-    static let ollamaPage = URL(string: "https://ollama.com/download")!
     private var timer: Timer?, serverOK = false
 
     init(gate: Gate, ollama: OllamaServer, transcriber: Transcriber) {
@@ -74,9 +75,21 @@ import SwiftUI
             serverOK = problem == nil; serverNote = problem ?? "Connected"; testing = false; health.brainReady = serverOK
         }
     }
+    /// Downloads Codex if it is missing, then opens the browser to sign in to ChatGPT.
     func signIn() {
-        signingIn = true
-        Task { _ = await SystemCheck.codexLogin(); signingIn = false; await refresh(full: false) }
+        codexNote = nil
+        Task {
+            if CodexClient.locate() == nil {
+                codexProgress = 0
+                do { try await Installer.install(Installer.codex) { p in DispatchQueue.main.async { self.codexProgress = p } } }
+                catch { codexProgress = nil; codexNote = error.localizedDescription; return }
+                codexProgress = nil; codexInstalled = true
+            }
+            signingIn = true
+            let ok = await SystemCheck.codexLogin()
+            signingIn = false; await refresh(full: false)
+            if !ok, !health.brainReady { codexNote = "Sign-in did not finish. Press Sign in to try again." }
+        }
     }
     func downloadSpeech() {
         speechProgress = 0; speechNote = nil
@@ -87,10 +100,16 @@ import SwiftUI
             } catch { speechProgress = nil; speechNote = error.localizedDescription }
         }
     }
+    /// Gets the Ollama engine first when this Mac has none, then the model.
     func downloadGate() {
         gateProgress = 0; gateNote = nil
         Task {
             do {
+                if OllamaServer.binary() == nil {
+                    gateNote = "Getting Ollama, the engine that runs it"
+                    try await Installer.install(Installer.ollama) { p in DispatchQueue.main.async { self.gateProgress = p } }
+                    health.gateRuntime = true; gateProgress = 0; gateNote = "Starting"
+                }
                 try await ollama.ensure(gate)
                 try await gate.pull { p in DispatchQueue.main.async { if let f = p.fraction { self.gateProgress = f }; self.gateNote = p.status } }
                 gateProgress = nil; gateNote = nil; health.gateModel = await gate.hasModel()
@@ -135,19 +154,19 @@ struct SetupView: View {
             }
             GroupBox("Model that does the work") {
                 Picker("", selection: Binding(get: { m.useServer }, set: { m.chooseServer($0) })) {
-                    Text("GPT-6.1 Terra (cloud)").tag(false); Text("Local models").tag(true)
+                    Text("ChatGPT account (recommended)").tag(false); Text("My own model server").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().padding(.vertical, 4)
                 if m.useServer {
-                    Row(done: m.health.gateRuntime, title: "Ollama", detail: m.health.gateRuntime ? "Installed." : "Local models need Ollama on this Mac. Install it from ollama.com, then come back: this turns green by itself.") {
-                        Button("Get Ollama") { NSWorkspace.shared.open(SetupModel.ollamaPage) }
-                    }
                     Row(done: m.health.brainReady, title: "Model server", detail: m.serverNote ?? "Any OpenAI-compatible server, such as vLLM or llama.cpp. Requests and screenshots go only there.") {
                         HStack { TextField("http://127.0.0.1:8960/v1", text: $m.serverText).frame(width: 190); Button(m.testing ? "Testing…" : "Test") { m.testServer() }.disabled(m.testing) }
                     }
                 } else {
-                    Row(done: m.health.brainReady, title: m.codexInstalled ? "Codex sign-in" : "Codex CLI", detail: m.codexInstalled ? "Requests and screenshots go to OpenAI through your own sign-in." : "Install the Codex CLI first, then sign in.") {
-                        if m.codexInstalled { Button(m.signingIn ? "Waiting for browser…" : "Sign in") { m.signIn() }.disabled(m.signingIn) }
-                        else { Link("Install Codex", destination: URL(string: "https://github.com/openai/codex")!) }
+                    Row(done: m.health.brainReady, title: "Sign in with ChatGPT",
+                        detail: m.codexNote ?? (m.codexProgress != nil ? "Downloading OpenAI’s Codex, which connects Freehand to your account…"
+                            : m.codexInstalled ? "Your browser opens to sign in. Requests and screenshots go to OpenAI through your own account, using GPT-6.1 Terra."
+                            : "Freehand downloads OpenAI’s Codex (about 450 MB), then your browser opens to sign in. Needs a ChatGPT plan that includes Codex.")) {
+                        if let p = m.codexProgress { ProgressView(value: p).frame(width: 140) }
+                        else { Button(m.signingIn ? "Waiting for browser…" : m.codexInstalled ? "Sign in" : "Set up") { m.signIn() }.disabled(m.signingIn) }
                     }
                 }
             }
@@ -155,14 +174,9 @@ struct SetupView: View {
                 Row(done: m.health.speechModel, title: "Speech to text", detail: m.speechNote ?? "Parakeet, about 0.6 GB. Runs on this Mac.") {
                     if let p = m.speechProgress { ProgressView(value: p).frame(width: 140) } else { Button("Download") { m.downloadSpeech() } }
                 }
-                if m.health.gateRuntime || m.useServer { // with local models, the Ollama row is shown above
-                    Row(done: m.health.gateModel, title: "Request detection", detail: m.gateNote ?? "Llama 3.2 3B through Ollama, about 2 GB. Decides what you said to Freehand.") {
-                        if let p = m.gateProgress { ProgressView(value: p).frame(width: 140) } else { Button("Download") { m.downloadGate() }.disabled(!m.health.gateRuntime) }
-                    }
-                } else {
-                    Row(done: false, title: "Ollama", detail: "Runs the small model that decides what you said to Freehand. Install it, then come back here.") {
-                        Button("Get Ollama") { NSWorkspace.shared.open(SetupModel.ollamaPage) }
-                    }
+                Row(done: m.health.gateModel && m.health.gateRuntime, title: "Request detection",
+                    detail: m.gateNote ?? "A small model that tells requests apart from other talk, about 2 GB\(m.health.gateRuntime ? "" : " plus its engine, Ollama (about 600 MB)"). Runs on this Mac.") {
+                    if let p = m.gateProgress { ProgressView(value: p).frame(width: 140) } else { Button("Download") { m.downloadGate() } }
                 }
             }
             HStack {

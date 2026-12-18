@@ -38,7 +38,8 @@ public final class CodexClient: Backend, @unchecked Sendable {
 
     public static func locate() -> String? {
         let home = NSHomeDirectory()
-        let paths = [ProcessInfo.processInfo.environment["FREEHAND_CODEX"], "\(home)/.local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
+        let own = Paths.support.appendingPathComponent("codex/bin/codex").path // downloaded by the setup window
+        let paths = [ProcessInfo.processInfo.environment["FREEHAND_CODEX"], own, "\(home)/.local/bin/codex", "\(home)/.codex/packages/standalone/current/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
         return paths.compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
@@ -59,7 +60,7 @@ public final class CodexClient: Backend, @unchecked Sendable {
     }
 
     public func start(cwd: URL) async throws {
-        guard let bin = Self.locate() else { throw CodexError(message: "codex was not found. Install it and run: codex login") }
+        guard let bin = Self.locate() else { throw CodexError(message: "Freehand is not connected to ChatGPT yet. Open Settings, then Setup, and press Set up.") }
         let config = (try? String(contentsOfFile: NSHomeDirectory() + "/.codex/config.toml", encoding: .utf8)) ?? ""
         proc.executableURL = URL(fileURLWithPath: bin)
         proc.arguments = Self.arguments(config: config)

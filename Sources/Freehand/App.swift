@@ -18,8 +18,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
     var phraseBegan = Date.distantPast, question: (text: String, shown: Date)?
     var said = "", asked = false, tokens = (all: 0, fresh: 0, calls: 0), session = 0, tokenItem: NSMenuItem?
-    let setup = SetupWindow()
-    var loginItem: NSMenuItem?
+    let setup = SetupWindow(), settings = SettingsWindow()
+    var updateItem: NSMenuItem?, update: Release?
 
     init(oneShot: String?) { self.oneShot = oneShot }
 
@@ -69,7 +69,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         let key = HotKeys.shared.add(kVK_Space) { if $0 { self.toggleLive() } }
         let type = HotKeys.shared.add(kVK_ANSI_T) { if $0 { self.typeRequest() } }
         _ = HotKeys.shared.add(kVK_ANSI_Y) { if $0, self.overlay.isConfirming { self.overlay.answer(true) } }
-        buildMenu()
+        buildMenu(); checkForUpdate()
         if !key || !type { overlay.show(.error, "A shortcut is taken by another app", "Use the menu bar icon instead", hideAfter: 8) }
         Task {
             do { try await agent.warmUp() } catch { overlay.show(.error, "The model is not ready", error.localizedDescription, hideAfter: 10) }
@@ -86,9 +86,17 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     func applicationWillTerminate(_ n: Notification) { let a = agent!; listener.stop(); ollama.terminate(); Task.detached { await a.shutdown() }; usleep(100_000) }
 
     @objc func openSetup() { setup.show(gate: gate, ollama: ollama, transcriber: transcriber) }
-    @objc func toggleStartAtLogin() {
-        do { try SetupWindow.setStartsAtLogin(!SetupWindow.startsAtLogin) } catch { overlay.show(.error, "Could not change Start at login", error.localizedDescription, hideAfter: 6) }
-        loginItem?.state = SetupWindow.startsAtLogin ? .on : .off
+    @objc func openSettings() { settings.show { [weak self] in self?.openSetup() } }
+    @objc func openUpdate() { NSWorkspace.shared.open(update?.page ?? Updates.releases) }
+    /// At most once a day, and only when the user leaves it on in Settings.
+    func checkForUpdate() {
+        let d = UserDefaults.standard, last = d.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+        guard AppSettings.checksUpdates(), Date().timeIntervalSince(last) > 86_400 else { return }
+        Task {
+            guard case .available(let r) = await Updates.check() else { d.set(Date(), forKey: "lastUpdateCheck"); return }
+            d.set(Date(), forKey: "lastUpdateCheck")
+            update = r; updateItem?.title = "Freehand \(r.version) is available…"; updateItem?.isHidden = false
+        }
     }
     func startMonitor() { monitor.start() }
 
@@ -100,9 +108,12 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         add("Start / end conversation  ⌃⌥Space", #selector(toggleLive)); add("Type a request  ⌃⌥T", #selector(typeRequest)); add("Stop  Esc", #selector(stopAction))
         add("New conversation", #selector(newConversation)); m.addItem(.separator())
         add("No Terra tokens used yet", nil); tokenItem = m.items.last
-        m.addItem(.separator()); add("Setup and health check…", #selector(openSetup))
-        add("Start at login", #selector(toggleStartAtLogin)); loginItem = m.items.last; loginItem?.state = SetupWindow.startsAtLogin ? .on : .off
-        m.addItem(.separator()); add("Quit Freehand", #selector(quit))
+        if case .server = Preferences.load().brain { tokenItem?.isHidden = true } // only means something for the cloud model
+        m.addItem(.separator())
+        add("Update available…", #selector(openUpdate)); updateItem = m.items.last; updateItem?.isHidden = true
+        add("Settings…", #selector(openSettings)); m.items.last?.keyEquivalent = ","
+        add("Setup and health check…", #selector(openSetup))
+        m.addItem(.separator()); add("Quit Freehand", #selector(quit)); m.items.last?.keyEquivalent = "q"
         i.menu = m; item = i
     }
     @objc func typeRequest() { overlay.ask { self.begin($0) } }
@@ -133,7 +144,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
                 overlay.resting = { [weak self] in self?.rest() }; rest()
                 idle = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated { // never leave a forgotten microphone open
-                        if let self, Date().timeIntervalSince(self.lastUseful) > 600 { self.endLive("Stopped listening after 10 quiet minutes") }
+                        let quiet = AppSettings.quietMinutes()
+                        if let self, Date().timeIntervalSince(self.lastUseful) > Double(quiet * 60) { self.endLive("Stopped listening after \(quiet) quiet minutes") }
                     }
                 }
             } catch { endLive(nil); overlay.show(.error, "Could not start listening", error.localizedDescription, hideAfter: 8) }

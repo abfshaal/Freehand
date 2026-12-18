@@ -39,6 +39,44 @@ public struct Preferences: Equatable, Sendable {
     }
 }
 
+/// Where Freehand keeps the tools it downloads for the user.
+public enum Paths {
+    public static var support: URL {
+        if let s = ProcessInfo.processInfo.environment["FREEHAND_SUPPORT"] { return URL(fileURLWithPath: s) } // for trying installs without touching the real folder
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Freehand")
+    }
+}
+
+/// Everyday settings from the Settings window.
+public enum AppSettings {
+    public static let quietChoices = [5, 10, 20, 30]
+    /// Minutes without a request before the microphone turns itself off.
+    public static func quietMinutes(_ d: UserDefaults = .standard) -> Int { let v = d.integer(forKey: "quietMinutes"); return v > 0 ? v : 10 }
+    public static func setQuietMinutes(_ m: Int, _ d: UserDefaults = .standard) { d.set(m, forKey: "quietMinutes") }
+    public static func checksUpdates(_ d: UserDefaults = .standard) -> Bool { d.object(forKey: "checkUpdates") as? Bool ?? true }
+    public static func setChecksUpdates(_ on: Bool, _ d: UserDefaults = .standard) { d.set(on, forKey: "checkUpdates") }
+}
+
+/// A published release of Freehand, from GitHub's "latest release" reply.
+public struct Release: Equatable, Sendable {
+    public var version: String, page: URL
+    public static func parse(_ data: Data) -> Release? {
+        guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let tag = o["tag_name"] as? String,
+              let page = (o["html_url"] as? String).flatMap(URL.init(string:)), o["draft"] as? Bool != true, o["prerelease"] as? Bool != true else { return nil }
+        return Release(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag, page: page)
+    }
+    /// "0.2.0" is newer than "0.1.9"; anything after "-" or "+" is ignored, so a local build of 0.1.0 is not offered 0.1.0 again.
+    public static func isNewer(_ a: String, than b: String) -> Bool {
+        func parts(_ s: String) -> [Int] {
+            let core = (s.hasPrefix("v") ? String(s.dropFirst()) : s).split(whereSeparator: { $0 == "-" || $0 == "+" }).first.map(String.init) ?? ""
+            return core.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let x = parts(a), y = parts(b)
+        for i in 0..<max(x.count, y.count) { let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0; if l != r { return l > r } }
+        return false
+    }
+}
+
 /// Everything Freehand needs before the first conversation, in the order the setup window shows it.
 public enum Need: String, CaseIterable, Sendable {
     case microphone, accessibility, screenRecording, brain, speechModel, gateRuntime, gateModel

@@ -51,7 +51,7 @@ public enum SystemCheck {
         } catch { return error.localizedDescription }
     }
 
-    static func run(_ bin: String, _ args: [String], timeout: Double = 10) async -> Int32 {
+    public static func run(_ bin: String, _ args: [String], timeout: Double = 10) async -> Int32 {
         await withCheckedContinuation { c in
             let p = Process(); p.executableURL = URL(fileURLWithPath: bin); p.arguments = args
             p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
