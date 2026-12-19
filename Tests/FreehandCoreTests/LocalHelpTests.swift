@@ -11,7 +11,9 @@ final class LocalHelpTests: XCTestCase {
     e65 TextField "Address and search bar" = a.example at 700,130
     """
     func testOnlyGemmaGetsHelp() {
-        for m in ["inkling-2-mini", "holo4-35b-a3b", "qwen4-35b-a3b", "anything"] { XCTAssertEqual(LocalProfile.named(m).help, LocalHelp(), m) }
+        for m in ["inkling-2-mini", "holo4-35b-a3b", "anything"] { XCTAssertEqual(LocalProfile.named(m).help, LocalHelp(), m) }
+        var qwen = LocalHelp(); qwen.notice = true; qwen.retryTemperature = 0.6 // Qwen4 gets these two and nothing else
+        XCTAssertEqual(LocalProfile.named("qwen4-35b-a3b").help, qwen)
         XCTAssertEqual(LocalProfile.named("gemma-4-26b-a4b").help, .gemma)
         XCTAssertFalse(LocalProfile.named("gemma-4-26b-a4b").pixels)
     }

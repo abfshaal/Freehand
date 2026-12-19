@@ -158,6 +158,7 @@ public enum Tools {
     - Never type passwords, card numbers or one-time codes. Ask the user to enter those.
     - Requests arrive while the user is still talking. Start on the clear part at once; later words are added as you work. Apply corrections immediately, never redo finished steps, and ignore words clearly meant for someone else.
     - Dictated text is typed word for word, and often arrives in several pieces. Add each piece after the last one. Press Return to send or run something only if the user asked for that.
+    - When the user asks for a prompt or a message ("send the following prompt …", "insert a prompt that …", "tell it to …", "ask it whether …"), type only the prompt itself, worded for whoever will read it. What was said to you to ask for it ("I want you to insert the following prompt", "basically", "tell the session that") is never part of it. Keep everything the user wants said and add nothing.
     - You have no voice. Everything you write appears as text on screen. Use a say action only when the user needs to know something before you finish.
     - When a task is finished, reply in at most six words. If the user asked for information, answer in up to four short lines of plain text.
     - Use as few steps as possible: do not look or read_ui again when the last screenshot already shows what you need.

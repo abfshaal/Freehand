@@ -99,6 +99,8 @@ public enum Quick {
         return !said.isEmpty && scene.sessions.contains { squeeze(words($0.name)).hasPrefix(said) } ? .wait : nil
     }
 
+    /// "… but do not send it yet" is about the text, not part of it; "slash resume" means /resume. Both are for the model.
+    static let notText = #"\b(?:do not|don't|don’t|dont|without)\s+(?:send|sending|run|running|submit|press|hit|enter)\b|^slash\s"#
     /// continuing: more of a text being dictated. typedInto: the session that the last text went to.
     public static func plan(_ heard: String, _ scene: Scene, continuing: Bool = false, typedInto: String? = nil) -> Plan? {
         let text = heard.trimmingCharacters(in: .whitespacesAndNewlines), w = words(text)
@@ -106,7 +108,7 @@ public enum Quick {
         let here = scene.terminal ? scene.shown : nil
         if let here, here.name == typedInto {
             if sends.contains(w.joined(separator: " ")) { return Plan([key("return")], "Sent", session: here.name) }
-            if continuing { return edits.contains(w[0]) ? nil : Plan([session(here.name, " " + text)], "Typed in \(here.name)", session: here.name) }
+            if continuing { return edits.contains(w[0]) || text.range(of: notText, options: [.regularExpression, .caseInsensitive]) != nil ? nil : Plan([session(here.name, " " + text)], "Typed in \(here.name)", session: here.name) }
         }
         if continuing { return nil }
         return terminal(text, scene, here) ?? browser(w, scene) ?? address(text) ?? app(text, scene)
@@ -116,6 +118,12 @@ public enum Quick {
         guard !scene.sessions.isEmpty else { return nil }
         func typed(_ name: String, _ raw: String) -> Plan? {
             var t = raw.trimmingCharacters(in: .whitespacesAndNewlines), then: [Action] = []
+            // "write a prompt asking …" describes the text; wording it is for the model.
+            if t.range(of: #"^(?:(?:a|an|the|this|that|another|following|new)\s+)+(?:prompt|message|question|reply)\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return nil }
+            // "with the following and send it. …", "and send the following prompt. …": the words that ask are still in front of the prompt. Taking them off is for the model.
+            if t.range(of: #"^(?:\S+\s+){0,6}?(?:the\s+)?following\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return nil }
+            // "… but do not send it yet" is about the text, not part of it; "slash resume" means /resume.
+            if t.range(of: notText, options: [.regularExpression, .caseInsensitive]) != nil { return nil }
             if let m = match(ending, t), m[0].count < t.count { t = String(t.dropLast(m[0].count)); then = [key("return")] }
             t = t.split(whereSeparator: \.isNewline).joined(separator: " ")
             return t.isEmpty ? nil : Plan([session(name, t)] + then, then.isEmpty ? "Typed in \(name)" : "Sent to \(name)", session: name)
@@ -135,7 +143,10 @@ public enum Quick {
         let place = words(p[2]), dictated = p[3]
         if ["in", "on"].contains(p[1].lowercased()), dictated.isEmpty { return nil }
         let explicit = !about.isDisjoint(with: place), bare = place.filter { !filler.contains($0) }
-        let hit = find(place.filter { !articles.contains($0) }, in: scene.sessions) ?? (bare.isEmpty ? nil : find(bare, in: scene.sessions))
+        // "the session one session" is session-1: try the name without the words that only say it is a session.
+        let named = Array(place.filter { !articles.contains($0) }.reversed().drop { about.contains($0) }.reversed())
+        let hit = find(place.filter { !articles.contains($0) }, in: scene.sessions) ?? (named.isEmpty ? nil : find(named, in: scene.sessions)) ?? (bare.isEmpty ? nil : find(bare, in: scene.sessions))
+        if hit == nil, bare.isEmpty, place.contains(where: { digits[$0] != nil || Int($0) != nil }) { return nil } // a numbered session that was not found is not "the one in front"
         if let hit {
             // Without a word like "session", and with another app in front, only a name said exactly will do.
             guard explicit || scene.terminal || hit.score >= 0.97 else { return nil }

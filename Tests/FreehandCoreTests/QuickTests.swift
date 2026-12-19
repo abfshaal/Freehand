@@ -34,6 +34,14 @@ final class QuickTests: XCTestCase {
         XCTAssertEqual(steps(Quick.plan("Type to do list", scene(terminal: true))), "freefall: to do list")
         XCTAssertEqual(steps(Quick.plan("Prompt it to add a dark mode", scene(terminal: true))), "freefall: add a dark mode")
     }
+    func testADescribedPromptGoesToTheModel() {
+        for said in ["Go to the freefall session and write a prompt asking which channels we monitor", "Open freefall and type the following prompt, fix the login test"] { XCTAssertEqual(steps(Quick.plan(said, scene())), "model", said) }
+    }
+    func testWordsAboutTheTextAreNotTyped() {
+        let s = scene(terminal: true)
+        for said in ["Prompt it with the following and send it. Write tests.", "Tell it to fix the login test, but do not run the tests", "Tell it to fix the login test, but don't send it yet", "Type slash resume"] { XCTAssertEqual(steps(Quick.plan(said, s)), "model", said) }
+        XCTAssertNil(Quick.plan("but don't send it yet", s, continuing: true, typedInto: "freefall"))
+    }
     func testAnythingUnclearGoesToTheModel() {
         for said in [
             "Go to the seed session", "Go to the marketing session", "Open the calendar", "Type hello", "Write to Dana that I am late", "Tell Dana that I am late", "Ask Priya when she is free",

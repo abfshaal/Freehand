@@ -10,6 +10,8 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
     let web: WKWebView, window: NSWindow
     var highlights = 0, notes: [String] = [], loaded: CheckedContinuation<Void, Never>?
     nonisolated static let size = CGSize(width: 1440, height: 931)
+    /// BENCH_SCALE=0.5 sends the full screenshot at half size, as a real screen sent at half its points would be.
+    nonisolated static let scale = ProcessInfo.processInfo.environment["BENCH_SCALE"].flatMap(Double.init) ?? 1
     override init() {
         web = WKWebView(frame: CGRect(origin: .zero, size: Self.size))
         window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -4000, y: -4000), size: Self.size), styleMask: .borderless, backing: .buffered, defer: false)
@@ -65,7 +67,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         let r = (region ?? CGRect(origin: .zero, size: Self.size)).intersection(CGRect(origin: .zero, size: Self.size))
         guard !r.isEmpty else { throw CodexError(message: "That region is off screen") }
         c.rect = r
-        let img = try await web.takeSnapshot(configuration: c), k = region == nil ? 1.0 : min(2.0, 1440 / r.width)
+        let img = try await web.takeSnapshot(configuration: c), k = region == nil ? Self.scale : min(2.0, 1440 / r.width)
         let w = Int(r.width * k), h = Int(r.height * k)
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep); NSGraphicsContext.current!.imageInterpolation = .high
@@ -150,6 +152,26 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
 }
 @MainActor func js0(_ s: Sim, _ id: String) async { _ = await s.js("sim.begin(\(lit(id)))") }
 setvbuf(stdout, nil, _IONBF, 0)
+// --quick in.json out.json: what Quick.plan does with each recorded request ([{i, said, situation, apps}]), to compare with what was really done.
+if let i = CommandLine.arguments.firstIndex(of: "--quick"), CommandLine.arguments.count > i + 2 {
+    let rows = (try! JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[i + 1])))) as! [JSON]
+    var out: [JSON] = []
+    for r in rows {
+        var s = Scene(); let sit = r["situation"] as? String ?? ""
+        s.app = String(sit.dropFirst("Front app: ".count).prefix { $0 != "." })
+        s.browser = s.app.contains("Chrome") || s.app.contains("Safari"); s.centre = CGPoint(x: 720, y: 465)
+        s.apps = Set((r["apps"] as? [String] ?? []))
+        if let a = sit.range(of: "Terminal sessions: "), let b = sit.range(of: ". On screen: ") {
+            let shown = String(sit[b.upperBound...].prefix { $0 != "." })
+            s.sessions = sit[a.upperBound..<b.lowerBound].components(separatedBy: ", ").map { TerminalSession(name: $0, shown: $0 == shown) }
+            s.terminal = s.app == "Ghostty"
+        }
+        let said = String((r["said"] as? String ?? "").prefix { !$0.isNewline })
+        let p = Quick.plan(said, s)
+        out.append(["i": r["i"]!, "plan": p.map { $0.actions.map { a -> JSON in var d: JSON = ["type": a.kind.rawValue]; if let v = a.element { d["element"] = v }; if let v = a.text { d["text"] = v }; if let v = a.keys { d["keys"] = v }; if let v = a.dy { d["dy"] = v }; return d } } ?? NSNull()])
+    }
+    try! JSONSerialization.data(withJSONObject: out).write(to: URL(fileURLWithPath: CommandLine.arguments[i + 2])); exit(0)
+}
 NSApplication.shared.setActivationPolicy(.prohibited)
 Task { @MainActor in await bench() }
 NSApp.run()

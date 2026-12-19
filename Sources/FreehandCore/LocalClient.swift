@@ -13,7 +13,16 @@ public struct LocalProfile: Sendable {
     public static func named(_ model: String) -> LocalProfile {
         var p = LocalProfile(); let m = model.lowercased(), env = ProcessInfo.processInfo.environment
         if m.contains("holo") { p.keep = 2; p.limit = 3 }
-        if m.contains("inkling") { p.pixels = true; p.limit = 6; p.rules = "- In a terminal, type what the user dictated and stop there: no return unless they said to send or run it. Then call answer at once. Never wait to see what a command or a coding agent does with it, unless the user asked what it says."; p.body = #"{"tool_choice":"auto","chat_template_kwargs":{"reasoning_effort":"none"}}"# }
+        if m.contains("inkling") { p.pixels = true; p.limit = 6; p.rules = "- In a terminal, type the text the user asked for and stop there: no return unless they said to send or run it. Then call answer at once. Never wait to see what a command or a coding agent does with it, unless the user asked what it says."; p.body = #"{"tool_choice":"auto","chat_template_kwargs":{"reasoning_effort":"none"}}"# }
+        // Qwen4-35B-A3B on vLLM, tested 18 December 2026. Left alone it keeps clicking what is in front when the answer is in another app; with this it passed 72 of 72.
+        if m.contains("qwen4") {
+            p.body = #"{"chat_template_kwargs":{"reasoning_effort":"none"}}"#; p.help.notice = true; p.help.retryTemperature = 0.6
+            p.rules = """
+            - Notes and lists the user calls theirs ("my shopping list", "my books note") are in the Notes app. Messages, bills and invoices from other people or companies are in Mail. Open that app first, whatever is in front now.
+            - If a step changed nothing, do not repeat it: do something different.
+            - Copy text such as numbers and codes exactly as the screen shows them, character by character. Never write one from memory.
+            """
+        }
         if let c = env["FREEHAND_LOCAL_COORDS"] { p.pixels = c == "pixels" }
         if let b = env["FREEHAND_LOCAL_BODY"] { p.body = b }
         p.tuneHelp(model: m, env: env)
@@ -60,7 +69,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
             }
             let answer: JSON = ["type": "function", "function": ["name": "answer", "description": "Finish the task, or reply to the user, in one short sentence.",
                 "parameters": ["type": "object", "properties": ["content": ["type": "string"]], "required": ["content"]] as JSON] as JSON]
-            let sys = (p["baseInstructions"] as? String ?? "") + "\n- Use one tool call per action. Every reply costs the user seconds, so put all the steps you can already see into one reply; they run in order and you then get one new screenshot. For a form that means click, type, click, type and the final click in the same reply. Stop and look only when the next place to click is not on the screen yet.\n- All x, y, width and height values are integers \(profile.pixels ? "in pixels of the full screenshot, which is \(Int(size().width)) wide and \(Int(size().height)) high" : "from 0 to 1000, relative to the full screenshot").\n- Type dictated text in full: keep every word, including the first ones such as please.\n- If what the user names is not there after one good look, do not keep searching: call answer and say so.\n- One wait is enough. If the screen still looks the same, the action may already have worked: carry on.\n- Typing is not sending. In a terminal, chat or message box, press return only if the user asked to send or run it.\n- Always end with an answer that has text in it; if the user asked a question, the answer is in there.\n- Keep thinking very short. For a password, do the other steps, leave that field, and tell the user to type it.\n- When finished, call answer." + (profile.rules.isEmpty ? "" : "\n" + profile.rules) + (profile.help.rules.isEmpty ? "" : "\n" + profile.help.rules)
+            let sys = (p["baseInstructions"] as? String ?? "") + "\n- Use one tool call per action. Every reply costs the user seconds, so put all the steps you can already see into one reply; they run in order and you then get one new screenshot. For a form that means click, type, click, type and the final click in the same reply. Stop and look only when the next place to click is not on the screen yet.\n- All x, y, width and height values are integers \(profile.pixels ? "in pixels of the full screenshot, which is \(Int(size().width)) wide and \(Int(size().height)) high" : "from 0 to 1000, relative to the full screenshot").\n- Type dictated text in full: keep every word of the text itself, including its first ones such as please. The words that asked you for it (\"insert the following prompt\", \"tell the session that\") are not part of the text.\n- If what the user names is not there after one good look, do not keep searching: call answer and say so.\n- One wait is enough. If the screen still looks the same, the action may already have worked: carry on.\n- Typing is not sending. In a terminal, chat or message box, press return only if the user asked to send or run it.\n- Always end with an answer that has text in it; if the user asked a question, the answer is in there.\n- Keep thinking very short. For a password, do the other steps, leave that field, and tell the user to type it.\n- When finished, call answer." + (profile.rules.isEmpty ? "" : "\n" + profile.rules) + (profile.help.rules.isEmpty ? "" : "\n" + profile.help.rules)
             lock.withLock { loop?.cancel(); threadID = id; tools = specs.filter { !profile.help.without.contains(($0["function"] as? JSON)?["name"] as? String ?? "") } + [answer]; steers = []; history = [["role": "system", "content": sys]] }
             return ["thread": ["id": id]]
         case "turn/start":
@@ -246,7 +255,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
                     if said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, emptied < 2 { emptied += 1; lock.withLock { history.append(["role": "user", "content": "[Freehand, not the user] That reply was empty. Carry on, or call answer with one short sentence for the user."]) }; continue }
                     return finish(turn, said)
                 }
-                var shot: String?, final: String?
+                var shot: String?, final: String?, missed = false // missed: a step in this reply did not work
                 let parsed = calls.map { c -> (id: String, name: String, args: JSON) in
                     let f = c["function"] as? JSON ?? [:]
                     var args = (try? JSONSerialization.jsonObject(with: Data((f["arguments"] as? String ?? "{}").utf8))) as? JSON ?? [:]
@@ -261,7 +270,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
                     var out = "ok"
                     if g.tool == "answer" {
                         let text = (g.args["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if text.isEmpty, !said.isEmpty { final = said } else if text.isEmpty, let problem { final = problem } else if text.isEmpty, emptied < 2 { emptied += 1; out = "The answer was empty. Finish anything still undone, then call answer with one short sentence for the user: what you did, or what they asked to know." } else { final = text }
+                        if missed { out = "Not accepted: a step in this reply did not work. Read its result and the new screenshot first." } else if text.isEmpty, !said.isEmpty { final = said } else if text.isEmpty, let problem { final = problem } else if text.isEmpty, emptied < 2 { emptied += 1; out = "The answer was empty. Finish anything still undone, then call answer with one short sentence for the user: what you did, or what they asked to know." } else { final = text }
                         if final != nil, profile.help.verify > 0, steps >= profile.help.verify, !checked {
                             checked = true; final = nil
                             out = "Not finished yet. Compare the last screenshot with each thing the user asked for: the right item, every name, day, time and option, and whether it was saved. If something is missing or wrong, fix it now. If all of it is done, call answer again with the same text."
@@ -276,6 +285,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
                             if let h = onToolCall { h(["threadId": id, "turnId": turn, "tool": g.tool, "arguments": scaled]) { k.resume(returning: $0) } } else { k.resume(returning: [:]) }
                         }
                         let items = res["contentItems"] as? [JSON] ?? []
+                        if res["success"] as? Bool == false { missed = true }
                         if profile.help.endOnDecline, let t = items.first?["text"] as? String, (early + [t]).contains(where: { $0.contains("The user DECLINED") }) { return finish(turn, "Not done: you said no.") }
                         out = toModel(items.compactMap { $0["text"] as? String }.joined(separator: "\n")); problem = Self.problem(out); shot = items.compactMap { $0["imageUrl"] as? String }.last ?? shot
                         if !early.isEmpty { out = toModel(early.joined(separator: "\n")) + "\n" + out }
