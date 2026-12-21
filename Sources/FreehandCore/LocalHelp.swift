@@ -158,6 +158,7 @@ extension LocalClient {
         return "The user kept talking. The whole request is now: \(request)\nNothing has been typed yet. Type all of the text in this order, once. Do not redo steps that are already done."
     }
     static func dictationHint(_ text: String) -> String {
+        guard !text.contains(Agent.draftHeader) else { return text }
         let said = text.components(separatedBy: "\n\n[").first ?? text
         guard said.range(of: #"\b(type|write|dictate)\b[,:]?\s+\S+\s+\S+"#, options: [.regularExpression, .caseInsensitive]) != nil else { return text }
         let send = said.range(of: sending, options: [.regularExpression, .caseInsensitive]) != nil
@@ -251,9 +252,7 @@ extension LocalClient {
             .map { "\($0.id) \($0.label): " + (["CheckBox", "Switch", "RadioButton"].contains($0.role) ? ($0.value == "1" ? "on" : "off") : $0.value.isEmpty ? "(empty)" : $0.value) }.joined(separator: "\n")
     }
     private func act(_ list: [JSON], _ turn: String) async -> String {
-        let r: JSON = await withCheckedContinuation { k in
-            if let h = onToolCall { h(["threadId": currentThread, "turnId": turn, "tool": "act", "arguments": ["actions": list] as JSON]) { k.resume(returning: $0) } } else { k.resume(returning: [:]) }
-        }
+        let r = await dispatch("act", ["actions": list], thread: currentThread, turn: turn)
         return (r["contentItems"] as? [JSON] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
     }
     /// The exact option, or the only one whose words are part of what was asked ("Business plan" for "Business"), or the other way round.

@@ -7,6 +7,7 @@ import ScreenCaptureKit
 public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let lock = NSLock(), queue = DispatchQueue(label: "screen"), ci = CIContext()
     private var stream: SCStream?, latest: CVPixelBuffer?, lastChange = Date.distantPast
+    private var reference: VisualSnapshot?, generation = 0
     /// Widest screenshot to send. Codex gets 1440 to save tokens. An open model needs about one pixel per screen point:
     /// on a 2560-wide display, Inkling hit 52 of 72 small browser targets at 1440, and all 72 at 2560.
     public static let modelWidth: CGFloat = {
@@ -23,7 +24,8 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     public var map: ScreenMap { ScreenMap.fit(display: CGDisplayBounds(CGMainDisplayID()), maxWidth: Self.modelWidth, grid: Self.grid) }
 
     public func begin() async throws {
-        if lock.withLock({ stream != nil }) { return }
+        let (active, session) = lock.withLock { (stream != nil, generation) }
+        if active { return }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else { throw CodexError(message: "No display to capture") }
         let me = content.applications.filter { $0.processID == getpid() } // keep our own overlay out of the picture
@@ -36,15 +38,25 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         c.pixelFormat = kCVPixelFormatType_32BGRA; c.showsCursor = true
         let s = SCStream(filter: filter, configuration: c, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        try await s.startCapture()
-        let extra: SCStream? = lock.withLock { if stream == nil { stream = s; return nil }; return s }
-        if let extra { try? await extra.stopCapture() }
+        // The first complete frame can arrive before startCapture returns. A
+        // static screen may never produce a second one. Claim the stream first.
+        guard try lock.withLock({
+            guard session == generation else { throw Stopped() }
+            guard stream == nil else { return false }
+            stream = s; return true
+        }) else { return }
+        do { try await s.startCapture() }
+        catch { lock.withLock { if stream === s { clear() } }; throw error }
+        if lock.withLock({ stream !== s }) { try? await s.stopCapture(); throw Stopped() }
+    }
+    private func clear() {
+        generation += 1; stream = nil; latest = nil; reference = nil; lastChange = .distantPast
     }
     public func end() async {
-        let s = lock.withLock { () -> SCStream? in defer { stream = nil; latest = nil }; return stream }
+        let s = lock.withLock { () -> SCStream? in defer { clear() }; return stream }
         try? await s?.stopCapture()
     }
-    public func stream(_ s: SCStream, didStopWithError error: Error) { lock.withLock { if stream === s { stream = nil; latest = nil } } }
+    public func stream(_ s: SCStream, didStopWithError error: Error) { lock.withLock { if stream === s { clear() } } }
 
     public func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of type: SCStreamOutputType) {
         guard let info = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
@@ -52,7 +64,43 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // "complete" frames only arrive when something changed. A spinner or a blinking cursor never stops, so a small spot does not count as the screen changing.
         let full = Double(CVPixelBufferGetWidth(px) * CVPixelBufferGetHeight(px)), rects = info[.dirtyRects] as? [Any]
         let changed = rects.map { $0.reduce(0.0) { $0 + Self.area($1, full) } } ?? full
-        lock.withLock { latest = px; if changed > full * 0.004 { lastChange = Date() } }
+        receive(px, significant: changed > full * 0.004, from: s)
+    }
+
+    func receive(_ px: CVPixelBuffer, significant: Bool, from source: SCStream? = nil) {
+        lock.withLock {
+            guard source === stream else { return }
+            latest = px
+            if significant { lastChange = Date() }
+        }
+    }
+
+    private func withPixels<T>(_ px: CVPixelBuffer, _ read: (Int, Int, (Int, Int) -> SIMD3<UInt8>) -> T) throws -> T {
+        guard CVPixelBufferLockBaseAddress(px, .readOnly) == kCVReturnSuccess else { throw CodexError(message: "Cannot lock screen frame") }
+        defer { CVPixelBufferUnlockBaseAddress(px, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(px) else { throw CodexError(message: "Cannot read screen frame") }
+        let stride = CVPixelBufferGetBytesPerRow(px)
+        return read(CVPixelBufferGetWidth(px), CVPixelBufferGetHeight(px)) { x, y in
+            let p = base.advanced(by: y * stride + x * 4).assumingMemoryBound(to: UInt8.self)
+            return SIMD3(p[0], p[1], p[2])
+        }
+    }
+
+    func remember(_ px: CVPixelBuffer, map: ScreenMap, session: Int = 0) throws {
+        let view = try withPixels(px) { VisualSnapshot(map: map, width: $0, height: $1, pixel: $2) }
+        try lock.withLock {
+            guard session == generation else { throw Stopped() }
+            reference = view
+        }
+    }
+
+    func change(for action: Action, map: ScreenMap) -> String? {
+        let (before, frame) = lock.withLock { (reference, latest) }
+        guard let before, let frame else { return "the live screen is unavailable" }
+        guard before.map == map else { return "the display geometry changed" }
+        guard [.click, .drag].contains(action.kind) else { return nil }
+        do { return try withPixels(frame) { before.change(for: action, map: map, width: $0, height: $1, pixel: $2) } }
+        catch { return error.localizedDescription }
     }
 
     private static func area(_ r: Any, _ full: Double) -> Double {
@@ -81,9 +129,9 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         try? await Task.sleep(for: .milliseconds(40))
     }
 
-    public func jpeg(region: CGRect?) async throws -> Data {
+    public func jpeg(region: CGRect?, preview: Bool = false) async throws -> Data {
         try await begin()
-        let t0 = Date(); var px = lock.withLock { latest }
+        let t0 = Date(), session = lock.withLock { generation }; var px = lock.withLock { latest }
         while px == nil, Date().timeIntervalSince(t0) < 3 { try await Task.sleep(for: .milliseconds(15)); px = lock.withLock { latest } }
         guard let px else { throw CodexError(message: "No screen image. Check Screen Recording permission") }
         var img = CIImage(cvPixelBuffer: px)
@@ -100,6 +148,7 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         img = img.cropped(to: CGRect(origin: .zero, size: size)) // rounding can add a row
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         guard let d = ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [quality: 0.72]) else { throw CodexError(message: "Could not encode the screen") }
+        if region == nil, !preview { try remember(px, map: m, session: session) }
         return d
     }
 }

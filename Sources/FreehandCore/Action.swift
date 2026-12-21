@@ -30,6 +30,13 @@ public struct Action: Equatable, Sendable {
             guard let n = (d[k] as? NSNumber)?.doubleValue, n.isFinite else { return nil }
             return n
         }
+        /// A shortcut as one string. Models also send it as a list of keys, or with a second layer of JSON around either.
+        func chord(_ v: Any?) -> String? {
+            if let list = v as? [String] { return list.joined(separator: "+") }
+            guard let s = v as? String else { return nil }
+            if let inner = try? JSONSerialization.jsonObject(with: Data(s.utf8), options: .fragmentsAllowed), inner is String || inner is [String] { return chord(inner) }
+            return s
+        }
         var a = Action(kind)
         a.x = num("x"); a.y = num("y"); a.toX = num("to_x"); a.toY = num("to_y")
         a.dx = num("dx"); a.dy = num("dy"); a.width = num("width"); a.height = num("height")
@@ -37,7 +44,7 @@ public struct Action: Equatable, Sendable {
         a.button = d["button"] as? String
         a.count = num("count").map { Int(max(1, min(3, $0))) }
         a.modifiers = d["modifiers"] as? [String] ?? []
-        a.text = d["text"] as? String; a.keys = d["keys"] as? String
+        a.text = d["text"] as? String; a.keys = chord(d["keys"])
         a.element = d["element"] as? String; a.op = d["op"] as? String
         a.path = d["path"] as? [String] ?? []
         a.risk = (d["risk"] as? String).flatMap { ["", "none"].contains($0.lowercased()) ? nil : $0 }
@@ -125,7 +132,7 @@ public enum Tools {
         return [
             tool("act", """
             Run 1-20 actions in order, then get a fresh screenshot. Put every step you can already predict in one call.
-            click{x,y,button?,count?,modifiers?} move{x,y} drag{x,y,to_x,to_y} scroll{x,y,dx?,dy?: pixels, positive dy scrolls down}
+            click{x,y,button?,count?,modifiers?} move{x,y} drag{x,y,to_x,to_y: moves or resizes things; never for selecting text you can read, which you type or clipboard_set} scroll{x,y,dx?,dy?: pixels, positive dy scrolls down}
             type{text} into the focused field; key{keys: "cmd+shift+t", "return", "down"}
             open_app{text: app name} open_url{text} open_path{text: file or folder}
             menu{path: ["File","New Window"]} uses the front app's menu bar directly
@@ -149,6 +156,8 @@ public enum Tools {
     - Act immediately. Do not narrate, plan aloud, or ask about details you can reasonably infer.
     - Batch aggressively: one act call should hold every step whose outcome you can predict.
     - Prefer, in order: open_app / open_url / menu / keyboard shortcuts, then press or set_value from read_ui, then clicking pixels.
+    - To copy something you can see, do not try to select it with the mouse: put its exact text on the clipboard with clipboard_set while it is still on screen, then go where it belongs and paste with cmd+v. Copying and pasting is one job, not finished until the text is in the other place. For a web address, bring the browser the user named to the front, press cmd+l, paste and press return; if they named no browser, use open_url.
+    - To clear what is typed in a terminal, or in a chat with an AI running in one, press ctrl+c once. cmd+a and delete do nothing there. Once only, and only when there is typed text to clear: a second press can quit what is running.
     - Every act returns what each action hit and a new screenshot. Check both against what you intended; if something missed, retry it or try another way.
     - Never claim success you cannot see. If the screen gives no confirmation, say so.
     - Requests are transcribed speech, so allow for mishearings. "this", "here" and "that" usually mean what is under the cursor or in front.

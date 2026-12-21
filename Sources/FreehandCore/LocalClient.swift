@@ -4,6 +4,8 @@ import Foundation
 public struct LocalProfile: Sendable {
     public var pixels = false          // coordinates in screenshot pixels instead of 0-1000
     public var keep = 2, limit = 8     // at `limit` screenshots, drop back to `keep`. Dropping rarely keeps the server's prompt cache useful.
+    /// How many screenshots of this size fit the server's context beside the instructions: about one token per 1024 pixels, and 18,000 tokens for pictures out of the 32,768 our vLLM servers allow.
+    public func limit(for s: CGSize) -> Int { min(limit, max(keep + 1, Int(18_000 * 1024 / max(1, s.width * s.height)))) }
     public var pictureFirst = false    // the screenshot comes before the request, so the server can read it while the user still speaks. Off: Inkling then thinks longer and follows the request less exactly
     public var rules = ""              // added to the instructions
     public var body = "{}"             // merged into each request, as JSON
@@ -21,6 +23,9 @@ public struct LocalProfile: Sendable {
             - Notes and lists the user calls theirs ("my shopping list", "my books note") are in the Notes app. Messages, bills and invoices from other people or companies are in Mail. Open that app first, whatever is in front now.
             - If a step changed nothing, do not repeat it: do something different.
             - Copy text such as numbers and codes exactly as the screen shows them, character by character. Never write one from memory.
+            - To copy something you can read on screen, call clipboard_set with its exact text. Do it first, while it is still in front of you: once you open another app you cannot see it any more. Never drag over text to select it and never press cmd+c for it; in a terminal both fail.
+            - "Copy this and paste it there" is one job, finished only when the text is in the other place: clipboard_set, go there, click the field, key cmd+v. To open a copied web address: clipboard_set, open the browser, key cmd+l (cmd+t first if a new tab was asked for), key cmd+v, key return, all in one reply. Opening the app is never the end of it.
+            - "Paste" with nothing new to copy means key cmd+v: what was copied earlier is still on the clipboard. Never type an address or a code that you cannot see on screen or in these notes.
             """
         }
         if let c = env["FREEHAND_LOCAL_COORDS"] { p.pixels = c == "pixels" }
@@ -69,7 +74,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
             }
             let answer: JSON = ["type": "function", "function": ["name": "answer", "description": "Finish the task, or reply to the user, in one short sentence.",
                 "parameters": ["type": "object", "properties": ["content": ["type": "string"]], "required": ["content"]] as JSON] as JSON]
-            let sys = (p["baseInstructions"] as? String ?? "") + "\n- Use one tool call per action. Every reply costs the user seconds, so put all the steps you can already see into one reply; they run in order and you then get one new screenshot. For a form that means click, type, click, type and the final click in the same reply. Stop and look only when the next place to click is not on the screen yet.\n- All x, y, width and height values are integers \(profile.pixels ? "in pixels of the full screenshot, which is \(Int(size().width)) wide and \(Int(size().height)) high" : "from 0 to 1000, relative to the full screenshot").\n- Type dictated text in full: keep every word of the text itself, including its first ones such as please. The words that asked you for it (\"insert the following prompt\", \"tell the session that\") are not part of the text.\n- If what the user names is not there after one good look, do not keep searching: call answer and say so.\n- One wait is enough. If the screen still looks the same, the action may already have worked: carry on.\n- Typing is not sending. In a terminal, chat or message box, press return only if the user asked to send or run it.\n- Always end with an answer that has text in it; if the user asked a question, the answer is in there.\n- Keep thinking very short. For a password, do the other steps, leave that field, and tell the user to type it.\n- When finished, call answer." + (profile.rules.isEmpty ? "" : "\n" + profile.rules) + (profile.help.rules.isEmpty ? "" : "\n" + profile.help.rules)
+            let sys = (p["baseInstructions"] as? String ?? "") + "\n- Use one tool call per action. Every reply costs the user seconds, so put all the steps you can already see into one reply; they run in order and you then get one new screenshot. For a form that means click, type, click, type and the final click in the same reply. Stop and look only when the next place to click is not on the screen yet.\n- All x, y, width and height values are integers \(profile.pixels ? "in pixels of the full screenshot, which is \(Int(size().width)) wide and \(Int(size().height)) high" : "from 0 to 1000, relative to the full screenshot").\n- Type dictated text in full: keep every word of the text itself, including its first ones such as please. The words that asked you for it (\"insert the following prompt\", \"tell the session that\") are not part of the text.\n- If what the user names is not there after one good look, do not keep searching: call answer and say so.\n- One wait is enough. If the screen still looks the same, the action may already have worked: carry on.\n- Typing is not sending. In a terminal, chat or message box, press return only if the user asked to send or run it. When the user asks you to write, start or draft a prompt for another model or coding agent, word it well, type it without the words that announced it, and leave it unsent unless they asked you to send it.\n- Always end with an answer that has text in it; if the user asked a question, the answer is in there.\n- Keep thinking very short. For a password, do the other steps, leave that field, and tell the user to type it.\n- When finished, call answer." + (profile.rules.isEmpty ? "" : "\n" + profile.rules) + (profile.help.rules.isEmpty ? "" : "\n" + profile.help.rules)
             lock.withLock { loop?.cancel(); threadID = id; tools = specs.filter { !profile.help.without.contains(($0["function"] as? JSON)?["name"] as? String ?? "") } + [answer]; steers = []; history = [["role": "system", "content": sys]] }
             return ["thread": ["id": id]]
         case "turn/start":
@@ -88,7 +93,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
             let img = p["url"] as? String, id = p["threadId"] as? String
             guard let (h, t) = lock.withLock({ () -> ([JSON], [JSON])? in
                 guard loop == nil, id == threadID else { return nil }
-                return (Self.trimmed(history + [Self.user("", profile.pictureFirst ? img : nil, pictureFirst: true)], keep: profile.keep, limit: profile.limit), tools)
+                return (Self.trimmed(history + [Self.user("", profile.pictureFirst ? img : nil, pictureFirst: true)], keep: profile.keep, limit: profile.limit(for: size())), tools)
             }), let body = try? payload(h, t, ["max_tokens": 1]) else { return [:] }
             var r = URLRequest(url: url.appendingPathComponent("chat/completions"), timeoutInterval: 60)
             r.httpMethod = "POST"; r.setValue("application/json", forHTTPHeaderField: "Content-Type"); r.httpBody = body
@@ -116,12 +121,13 @@ public final class LocalClient: Backend, @unchecked Sendable {
         let xy = ["x": "coord", "y": "coord"]
         return [
             t("click", "Click at a point", xy, ["button": "string", "count": "integer"]),
-            t("drag", "Drag from one point to another", xy.merging(["to_x": "coord", "to_y": "coord"]) { a, _ in a }),
+            t("drag", "Drag from one point to another, to move or resize something. Not for selecting text: text you can read on screen is typed where it should go, not copied", xy.merging(["to_x": "coord", "to_y": "coord"]) { a, _ in a }),
             t("scroll", "Scroll at a point. Positive dy scrolls down, in pixels", xy.merging(["dy": "integer"]) { a, _ in a }),
             t("type", "Type text into the focused field", ["text": "string"]),
             t("key", "Press a key or shortcut, such as return, down or cmd+t. After typing, do not press return unless the user asked to send, run or search", ["keys": "string"]),
             t("open_app", "Open or switch to an app by name", ["text": "string"]),
             t("open_url", "Open a web address", ["text": "string"]),
+            t("clipboard_set", "Copy: put this text on the clipboard, exactly as you read it on screen. Paste it later with key cmd+v", ["text": "string"]),
             t("menu", "Choose a menu bar item in the front app, such as [\"File\", \"New Window\"]", ["path": "list"]),
             t("press", "Press a control by its id from read_ui", ["element": "string"]),
             t("set_value", "Fill a field by its id from read_ui", ["element": "string", "text": "string"]),
@@ -168,6 +174,18 @@ public final class LocalClient: Backend, @unchecked Sendable {
         return ["role": "user", "content": [["type": "text", "text": (pictureFirst ? "" : text + "\n") + "<observation>\n"], ["type": "image_url", "image_url": ["url": image]], ["type": "text", "text": "\n</observation>" + (pictureFirst ? "\n" + text : "")]]]
     }
     /// Most open models work in 0-1000; the rest of Freehand works in screenshot pixels.
+    /// A region to zoom into, kept inside the screen. One that covers nearly all of it is just a fresh screenshot.
+    /// With a zoom goes a note saying which part of the screen the picture shows: without it a model clicks where things are in the zoomed picture.
+    static func fitted(_ a: JSON, in s: CGSize, pixels: Bool) -> (JSON, String?) {
+        func n(_ k: String) -> Double? { (a[k] as? NSNumber)?.doubleValue }
+        guard let x = n("x"), let y = n("y"), let w0 = n("width"), let h0 = n("height"), w0 > 4, h0 > 4 else { return ([:], nil) }
+        let w = min(w0, s.width), h = min(h0, s.height)
+        if w >= s.width * 0.8, h >= s.height * 0.8 { return ([:], nil) }
+        let l = max(0, min(x, s.width - w)), t = max(0, min(y, s.height - h))
+        func m(_ v: Double, _ full: Double) -> Int { Int((pixels ? v : v * 1000 / full).rounded()) }
+        let note = "This picture is only the part of the screen from x \(m(l, s.width)) to \(m(l + w, s.width)) and y \(m(t, s.height)) to \(m(t + h, s.height)). It is for reading. Coordinates in your actions are still those of the full screenshot, never positions in this picture."
+        return (["x": l, "y": t, "width": w, "height": h], note)
+    }
     func toPixels(_ v: Any) -> Any {
         if profile.pixels { return v }
         let s = size()
@@ -221,6 +239,18 @@ public final class LocalClient: Backend, @unchecked Sendable {
         return try JSONSerialization.data(withJSONObject: base.merging(extra) { _, b in b }.merging(set) { _, b in b }, options: .sortedKeys)
     }
 
+    /// Repair can await further model and AX calls. Check again at dispatch,
+    /// including the intermediate steps used to open menus during repair.
+    func dispatch(_ tool: String, _ args: JSON, thread: String, turn: String) async -> JSON {
+        guard !Task.isCancelled, lock.withLock({ steers.isEmpty && thread == threadID }) else {
+            return Agent.result("NOT RUN: the request changed", ok: false)
+        }
+        guard let onToolCall else { return Agent.result("Desktop unavailable", ok: false) }
+        return await withCheckedContinuation { k in
+            onToolCall(["threadId": thread, "turnId": turn, "tool": tool, "arguments": args]) { k.resume(returning: $0) }
+        }
+    }
+
     private func run(_ turn: String) async {
         do {
             var lastCall = "", repeats = 0, idle = 0, emptied = 0, problem: String?
@@ -230,7 +260,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
             for _ in 0..<40 {
                 let (msgs, t, id) = lock.withLock { () -> ([JSON], [JSON], String) in
                     for s in steers { history.append(["role": "user", "content": joined(s, typed: typedAny) ?? "The user just said, while you were working: \(s)"]) }
-                    steers = []; let h = Self.trimmed(history, keep: profile.keep, limit: profile.limit)
+                    steers = []; let h = Self.trimmed(history, keep: profile.keep, limit: profile.limit(for: size()))
                     return (profile.help.controls > 0 ? Self.latestControls(h) : h, tools, threadID)
                 }
                 var r = URLRequest(url: url.appendingPathComponent("chat/completions"), timeoutInterval: 90)
@@ -249,7 +279,12 @@ public final class LocalClient: Backend, @unchecked Sendable {
                 var calls = m["tool_calls"] as? [JSON] ?? [], said = m["content"] as? String ?? ""
                 if calls.isEmpty, let (c, rest) = Self.leaked(said) { calls = [c]; said = rest }
                 var keep: JSON = ["role": "assistant", "content": said]; if !calls.isEmpty { keep["tool_calls"] = calls }
-                lock.withLock { history.append(keep) }
+                // A correction arrived while the server was planning. Never commit
+                // the old reply or dispatch its tools against the revised request.
+                guard lock.withLock({
+                    guard steers.isEmpty else { return false }
+                    history.append(keep); return true
+                }) else { continue }
                 if calls.isEmpty {
                     if lock.withLock({ !steers.isEmpty }) { continue }
                     if said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, emptied < 2 { emptied += 1; lock.withLock { history.append(["role": "user", "content": "[Freehand, not the user] That reply was empty. Carry on, or call answer with one short sentence for the user."]) }; continue }
@@ -268,28 +303,33 @@ public final class LocalClient: Backend, @unchecked Sendable {
                 if repeats >= 3 { return finish(turn, nil, error: "The local model kept repeating the same step") }
                 for g in Self.grouped(parsed) {
                     var out = "ok"
-                    if g.tool == "answer" {
+                    if missed {
+                        out = "NOT RUN: an earlier step failed. Replan from the new screenshot."
+                    } else if lock.withLock({ !steers.isEmpty }) {
+                        out = "NOT RUN: the user changed the request."
+                    } else if g.tool == "answer" {
                         let text = (g.args["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if missed { out = "Not accepted: a step in this reply did not work. Read its result and the new screenshot first." } else if text.isEmpty, !said.isEmpty { final = said } else if text.isEmpty, let problem { final = problem } else if text.isEmpty, emptied < 2 { emptied += 1; out = "The answer was empty. Finish anything still undone, then call answer with one short sentence for the user: what you did, or what they asked to know." } else { final = text }
+                        if text.isEmpty, !said.isEmpty { final = said } else if text.isEmpty, let problem { final = problem } else if text.isEmpty, emptied < 2 { emptied += 1; out = "The answer was empty. Finish anything still undone, then call answer with one short sentence for the user: what you did, or what they asked to know." } else { final = text }
                         if final != nil, profile.help.verify > 0, steps >= profile.help.verify, !checked {
                             checked = true; final = nil
                             out = "Not finished yet. Compare the last screenshot with each thing the user asked for: the right item, every name, day, time and option, and whether it was saved. If something is missing or wrong, fix it now. If all of it is done, call answer again with the same text."
                         }
                     } else {
                         var scaled = toPixels(g.args) as? JSON ?? [:]
+                        var zoom: String?
+                        if g.tool == "look" { (scaled, zoom) = Self.fitted(scaled, in: size(), pixels: profile.pixels) }
                         var note: String?, early: [String] = []
                         if profile.help.lenient { (scaled, note, early) = await repaired(scaled, turn) }
                         steps += 1
                         if (scaled["actions"] as? [JSON])?.contains(where: { ["type", "set_value"].contains($0["type"] as? String ?? "") }) == true { typedAny = true }
-                        let res: JSON = await withCheckedContinuation { k in
-                            if let h = onToolCall { h(["threadId": id, "turnId": turn, "tool": g.tool, "arguments": scaled]) { k.resume(returning: $0) } } else { k.resume(returning: [:]) }
-                        }
+                        let res = await dispatch(g.tool, scaled, thread: id, turn: turn)
                         let items = res["contentItems"] as? [JSON] ?? []
-                        if res["success"] as? Bool == false { missed = true }
+                        if res["success"] as? Bool == false { missed = true; final = nil }
                         if profile.help.endOnDecline, let t = items.first?["text"] as? String, (early + [t]).contains(where: { $0.contains("The user DECLINED") }) { return finish(turn, "Not done: you said no.") }
                         out = toModel(items.compactMap { $0["text"] as? String }.joined(separator: "\n")); problem = Self.problem(out); shot = items.compactMap { $0["imageUrl"] as? String }.last ?? shot
                         if !early.isEmpty { out = toModel(early.joined(separator: "\n")) + "\n" + out }
                         if let note { out += "\n" + note }
+                        if let zoom { out += "\n" + zoom }
                         if profile.help.nearby, g.tool == "act", let n = await nearest(scaled, out, turn) { out += "\n" + n }
                         if profile.help.notice, g.tool == "act", let shot {
                             let still = before.map { Self.same($0, shot) } ?? false

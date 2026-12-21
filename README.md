@@ -20,6 +20,18 @@ Some everyday requests can only mean one thing, and Freehand does those at once 
 
 The larger model is either GPT-6.1 Terra through the Codex CLI, or an open model on a machine you control.
 
+### When the screen changes
+
+[TaskCoordinator](Sources/FreehandCore/TaskCoordinator.swift) chooses a direct command, an exact Accessibility match, or a visual plan. All three use the same safety rules. A correction interrupts the current batch; the local model client also discards plans returned while a correction was waiting.
+
+While Freehand works, it keeps the latest frame of the main display and a sampled copy of the view used for planning in memory. Before a model click or drag, it compares the target area (both ends for a drag) with the latest frame. It also checks the front app, window and keyboard focus. A changed target stops the batch and gives the model a new screenshot. An unrelated animation elsewhere need not stop a click. Direct Accessibility clicks check the named control again instead of needing a screenshot.
+
+These checks run locally. They don't stream video to the model or watch the desktop between tasks. They can miss subtle changes, changes after the last check, or controls that don't report focus reliably. Keep watching while Freehand acts.
+
+### Writing a prompt for another model
+
+Say "start writing the following prompt" (or "write", "type", "draft the following prompt") and then what you want asked. Freehand words it as a prompt, types it on one line into the input that has focus, and never sends it. What you say next is added to the same prompt. Say what you want changed ("no, not summarise, list the risks") and the prompt is written again with the change. "That's it" ends it, "send it" sends it, and any other command ("open the calendar") is carried out, not typed. The small model on your Mac decides which of these a phrase is, so it can be wrong at times, most often about speech that was not meant for Freehand.
+
 ## Privacy
 
 - Audio is transcribed on your Mac and is not sent anywhere.
@@ -276,6 +288,10 @@ We only tested Parakeet Ultra, and did not compare it with Whisper or others. It
 swift run Bench --name my-model --url http://127.0.0.1:8960/v1 --reps 3 --out results.jsonl
 ```
 
+`swift run Bench --talk scenarios.json --url …` plays spoken scenarios through the real gate and conversation logic, word by word and with pauses, and writes what happened and when; the format is at the top of that code in [Bench](Sources/Bench/main.swift).
+
+By default every request goes to the model. Add `--routes` to allow the simulator's native and Accessibility paths too. The `route` field in each result distinguishes `direct` from `model`. Three repetitions give 108 trials, not 108 different tasks. `swift run Bench --check-awareness` changes a control after the agent sees it, checks the stale click had no effect, then checks a fresh click reached the control. It doesn't need a model.
+
 Without `--url` it uses Codex. Add `--session` for one long conversation of 22 requests that lean on each other, and `--limit` to set `FREEHAND_CONTEXT` for the run.
 
 ## Development
@@ -283,6 +299,8 @@ Without `--url` it uses Codex. Add `--session` for one long conversation of 22 r
 ```sh
 swift test              # unit tests
 swift run Playground    # a harmless window to practise on
+# Optional: on an unlocked Mac with Screen Recording permission, change a test panel's color.
+FREEHAND_ONLY_APP=xctest swift test --filter LiveCaptureTests
 ```
 
 - `FreehandCore`: actions, safety rules, the agent loop and the model clients. No screen access.

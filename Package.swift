@@ -18,6 +18,7 @@ let package = Package(
         // Runs many tasks on a simulated desktop with made-up data, to compare models. Needs no permissions and never touches the real screen.
         .executableTarget(name: "Bench", dependencies: ["FreehandCore"], resources: [.copy("Resources/sim.html")]),
         .testTarget(name: "FreehandCoreTests", dependencies: ["FreehandCore"]),
+        .testTarget(name: "FreehandMacTests", dependencies: ["FreehandMac"]),
     ],
     swiftLanguageModes: [.v5]
 )

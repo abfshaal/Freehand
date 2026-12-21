@@ -6,6 +6,9 @@ public enum Cue: Equatable, Sendable {
     case request(String, whole: String, first: Bool, more: Bool)
     /// More of what was already under way, after a pause or in one very long breath.
     case more(String, dictation: Bool)
+    case draft(String, continuing: Bool)
+    /// The user wants the text they dictated, or the prompt being drafted, changed.
+    case change(String, draft: Bool)
     case chat(String), unfinished(String), ignored, stop
     /// The user said yes or no to the question on screen.
     case answer(Bool)
@@ -19,15 +22,20 @@ public final class Conversation: @unchecked Sendable {
     /// The question waiting for an OK on screen, if it was already there when this phrase began.
     public var question: () async -> String? = { nil }
     private let transcribe: ([Float]) async -> String, classify: (String, String?, String?, Bool) async -> Heard
+    private let follow: (String, String, String) async -> Follow // the phrase, what is being dictated, the words before it
     private let lock = NSLock()
     private var pending = 0, chain: Task<Void, Never>?
     // Touched only from the chain, one step at a time.
     private var carry = Utterance(), last: [String] = [], asked = 0, sent = 0, halted = false
     private var glued = false // the last piece was cut off mid-speech, so this one belongs to it
+    private var drafting = false // a prompt for another model is being composed
     private var dictating = false, openUntil = Date.distantPast, continuing: Bool? // continuing is decided when a phrase begins
-    static let window = 20.0
+    private var topic = "", lastText = "" // what is being dictated, and its latest words
+    static let window = 20.0, promptTopic = "a prompt for another AI model"
 
-    public init(transcribe: @escaping ([Float]) async -> String, classify: @escaping (String, String?, String?, Bool) async -> Heard) { self.transcribe = transcribe; self.classify = classify }
+    public init(transcribe: @escaping ([Float]) async -> String, classify: @escaping (String, String?, String?, Bool) async -> Heard, follow: @escaping (String, String, String) async -> Follow = { _, _, _ in .more }) {
+        self.transcribe = transcribe; self.classify = classify; self.follow = follow
+    }
 
     /// Partial audio is dropped when the previous piece is still being worked on; a finished phrase never is.
     /// cut: the speaker has not paused; the next piece carries straight on.
@@ -37,7 +45,7 @@ public final class Conversation: @unchecked Sendable {
             enqueue { await self.take(await self.transcribe(samples), final: final, cut: cut) }
         }
     }
-    public func reset() { lock.withLock { enqueue { self.carry.clear(); self.next(); self.glued = false; self.dictating = false } } }
+    public func reset() { lock.withLock { enqueue { self.carry.clear(); self.next(); self.glued = false; self.dictating = false; self.drafting = false } } }
     /// A task just ended. People read what was typed before they go on, so the dictation window starts again here.
     public func worked() { lock.withLock { enqueue { self.openUntil = max(self.openUntil, Date().addingTimeInterval(Self.window)) } } }
     public func finish() async { await lock.withLock { chain }?.value }
@@ -47,13 +55,15 @@ public final class Conversation: @unchecked Sendable {
     }
     private func next() { last = []; asked = 0; sent = 0; halted = false; continuing = nil }
     private func emit(_ c: Cue) async { await onCue?(c) }
-    private func begun(_ text: String) { dictating = Gate.isDictation(text) }
+    /// The user announced a prompt for another model. All their words go on: which of them are the announcement is for the model that writes it to say.
+    private func compose(_ words: String) async { drafting = true; dictating = false; lastText = words; await emit(.draft(words, continuing: false)) }
+    private func begun(_ text: String) { dictating = Gate.isDictation(text); topic = text; lastText = "" }
 
     func take(_ heard: String, final: Bool, cut: Bool = false, now: Date = Date()) async {
         // The speech model ends every piece with a full stop, also one cut in mid-sentence.
         let text = cut ? heard.trimmingCharacters(in: CharacterSet(charactersIn: " .…")) : heard
         let words = text.split(whereSeparator: \.isWhitespace).map(String.init), s = await status()
-        let goesOn = continuing ?? (glued || (dictating && (s.doing != nil || now < openUntil)))
+        let goesOn = continuing ?? (glued || ((dictating || drafting) && (s.doing != nil || now < openUntil)))
         if !words.isEmpty { continuing = goesOn }
         if final {
             let wasGlued = glued
@@ -61,33 +71,49 @@ public final class Conversation: @unchecked Sendable {
             glued = false
             guard !words.isEmpty else { return }
             if !cut, !wasGlued, await question() != nil, let yes = Gate.reply(text) {
-                carry.clear(); if yes { dictating = false }
+                carry.clear(); drafting = false; if yes { dictating = false }
                 return await emit(.answer(yes))
             }
+            if !goesOn { drafting = false }
             if goesOn {
                 switch Gate.rule(text, working: s.doing != nil, asked: false) {
-                case .stop: dictating = false; return await emit(.stop)
+                case .stop: drafting = false; dictating = false; return await emit(.stop)
                 case .ignore: glued = cut && wasGlued; return
                 default: break
                 }
-                glued = cut
-                if !wasGlued, Gate.endsDictation(text) { dictating = false; return await emit(.request(text, whole: text, first: true, more: cut)) }
-                return await emit(.more(text, dictation: dictating))
+                // Whether the words belong to the text is a judgement, so a model makes it. A piece cut off in mid-speech, or the first words of a prompt, need no asking.
+                let kind: Follow = wasGlued ? .more : await follow(text, drafting ? Self.promptTopic : topic, lastText)
+                if kind != .command { glued = cut }
+                switch kind {
+                case .more:
+                    lastText = text
+                    if drafting { return await emit(.draft(text, continuing: true)) }
+                    return await emit(.more(text, dictation: dictating))
+                case .change: return await emit(.change(text, draft: drafting))
+                case .ignore: return await emit(.ignored)
+                case .done: drafting = false; dictating = false; return await emit(.ignored)
+                case .command: drafting = false // the dictation is over; these words are judged like any others, below
+                }
             }
             dictating = false // the window closed; only a new request can open it again
             if sent > 0 {
                 let tail = Self.trim(words.dropFirst(sent))
                 if Gate.rule(tail, working: true, asked: false) == .stop { return await emit(.stop) }
+                // "… and start writing this prompt, ask it …", after the first half was already handed over
+                if !Gate.isPadding(tail), await classify(tail, nil, nil, false) == .prompt { glued = cut; return await compose(tail) }
                 // The rest of a sentence already under way: it may change the meaning, so it is always passed on.
                 glued = cut; begun(text)
                 if !Gate.isPadding(tail) { await emit(.request(tail, whole: text, first: false, more: cut)) }
                 return
             }
             carry.add(text)
-            let full = carry.text, label = await classify(full, s.doing, s.said, false)
+            let full = carry.text; var label = await classify(full, s.doing, s.said, false)
+            // While a task runs, a finished phrase that looks cut off is most often a correction ("no wait, make that medium"). The model that is working decides.
+            if label == .wait, s.doing != nil { label = .act }
             if label != .wait { carry.clear() }
             if [.act, .chat].contains(label) { glued = cut; begun(full) }
             switch label {
+            case .prompt: glued = cut; await compose(full)
             case .act: await emit(.request(full, whole: full, first: true, more: cut))
             case .chat: await emit(.chat(full))
             case .wait: await emit(.unfinished(full))

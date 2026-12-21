@@ -5,25 +5,39 @@ final class FakeDesktop: Desktop, @unchecked Sendable {
     var ctx = SafetyContext(bundleID: "com.example.app", appName: "Example")
     var done: [Action] = []; var stopAfter: Int?; var failOn: Action.Kind?
     func context(for a: Action) async -> SafetyContext { ctx }
+    var onPreview: (() async -> Void)?
+    func previewAction(_ a: Action, stop: StopFlag) async throws { await onPreview?() }
     func perform(_ a: Action, stop: StopFlag) async throws -> String {
+        if stop.isSet { throw Stopped() }
         if a.kind == failOn { throw CodexError(message: "boom") }
         done.append(a); if done.count == stopAfter { stop.set() }; return "ok"
     }
     var briefWaits = 0
-    func settle(brief: Bool) async { if brief { briefWaits += 1 } }
-    func screenshot(region: CGRect?) async throws -> Data { Data([1]) }
-    func readUI(query: String?) async -> String { "e1 button" }
+    var duringSettle: (() -> Void)?
+    func settle(brief: Bool) async { if brief { briefWaits += 1; duringSettle?() } }
+    var changedTarget: String?
+    func preview() async throws -> Data { Data([9]) }
+    func changeSinceScreenshot(for a: Action) async -> String? { changedTarget }
+    func screenshot(region: CGRect?) async throws -> Data {
+        defer { if region == nil { changedTarget = nil } }
+        return Data([changedTarget == nil ? 1 : 2])
+    }
+    var sceneInfo: Scene?, controls = "e1 button"
+    func scene() async -> Scene? { sceneInfo }
+    func readUI(query: String?) async -> String { controls }
     func situation() async -> String { "" }
 }
 final class FakeUI: AgentUI, @unchecked Sendable {
     var answer: Bool? = false; var asked: [String] = []
     func show(_ event: AgentEvent) {}
-    func confirm(_ reason: String) async -> Bool? { asked.append(reason); return answer }
+    var onConfirm: (() async -> Void)?
+    func confirm(_ reason: String) async -> Bool? { asked.append(reason); await onConfirm?(); return answer }
 }
 
 /// Answers every request at once, reporting a conversation of the given size.
 final class FakeBackend: Backend, @unchecked Sendable {
     var onNotification: ((String, [String: Any]) -> Void)?, onToolCall: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)?, onExit: ((String) -> Void)?
+    var hold = false, primes = false
     var size = 0, threads = 0, turns: [(thread: String, text: String)] = []
     func start(cwd: URL) async throws {}
     func terminate() {}
@@ -33,6 +47,7 @@ final class FakeBackend: Backend, @unchecked Sendable {
         case "turn/start":
             let t = p["threadId"] as! String, id = "u\(turns.count)"
             turns.append((t, (p["input"] as! [[String: Any]])[0]["text"] as! String))
+            if hold { return ["turn": ["id": id]] }
             Task { [self] in
                 try? await Task.sleep(for: .milliseconds(20))
                 await withCheckedContinuation { c in onToolCall?(["threadId": t, "turnId": id, "tool": "act", "arguments": ["actions": [["type": "type", "text": "typed \(id)"]]]]) { _ in c.resume() } }
@@ -106,6 +121,66 @@ final class CoreTests: XCTestCase {
         _ = await a.run(tool: "act", batch)
         XCTAssertEqual(u.asked.count, 1, "must not nag after a decline")
     }
+    func testDirectCorrectionReplacesClickInsteadOfExecutingBoth() async {
+        let d = FakeDesktop(), b = FakeBackend()
+        d.sceneInfo = Scene(); b.hold = true
+        let agent = Agent(desktop: d, ui: FakeUI()) { b }
+        d.controls = "e1 Button \"Details\" at 30,60\ne2 Button \"Help\" at 70,60"
+        d.onPreview = { d.onPreview = nil; await agent.submit("Click Help") }
+        await agent.submit("Click Details")
+        XCTAssertEqual(d.done.map(\.x), [70]); XCTAssertTrue(b.turns.isEmpty)
+    }
+    func testDirectAccessibilityTargetMustStillBeUniqueAndInPlace() async {
+        let d = FakeDesktop(), b = FakeBackend()
+        b.hold = true; d.sceneInfo = Scene()
+        let agent = Agent(desktop: d, ui: FakeUI()) { b }
+        d.controls = "e1 Button \"Details\" at 30,60"
+        await agent.submit("Click Details")
+        XCTAssertEqual(d.done.map(\.x), [30]); XCTAssertTrue(b.turns.isEmpty)
+        d.onPreview = { d.controls = "e1 Button \"Details\" at 90,60" }
+        await agent.submit("Click Details")
+        XCTAssertEqual(d.done.count, 1, "never click the old location")
+        XCTAssertEqual(b.turns.count, 1, "request a visual plan")
+    }
+    func testTargetChangesDuringPointerPreview() async {
+        let d = FakeDesktop(), agent = Agent(desktop: d, ui: FakeUI())
+        d.onPreview = { d.changedTarget = "dialog appeared during pointer movement" }
+        let r = await agent.run(tool: "act", ["actions": [["type": "click", "x": 10, "y": 20]]])
+        XCTAssertEqual(r["success"] as? Bool, false)
+        XCTAssertTrue(d.done.isEmpty)
+    }
+    func testCorrectionDuringPointerPreviewStopsInput() async {
+        let d = FakeDesktop(), b = FakeBackend()
+        b.hold = true
+        let agent = Agent(desktop: d, ui: FakeUI()) { b }
+        await agent.submit("Click the first link")
+        d.onPreview = { await agent.submit("No, the second link") }
+        _ = await agent.run(tool: "act", ["actions": [["type": "click", "x": 30, "y": 50]]])
+        XCTAssertTrue(d.done.isEmpty)
+        XCTAssertFalse(agent.stopFlag.isSet, "a revision isn't an emergency stop")
+        d.onPreview = nil
+        _ = await agent.run(tool: "act", ["actions": [["type": "click", "x": 30, "y": 80]]])
+        XCTAssertEqual(d.done.map(\.y), [80])
+    }
+    func testCorrectionInvalidatesPendingBatch() async {
+        let d = FakeDesktop(), ui = FakeUI(), b = FakeBackend()
+        b.hold = true
+        let agent = Agent(desktop: d, ui: ui) { b }
+        await agent.submit("Delete the selected file")
+        ui.answer = true
+        ui.onConfirm = { await agent.submit("Actually keep it and show me the folder instead") }
+        let result = await agent.run(tool: "act", ["actions": [["type": "key", "keys": "cmd+delete"], ["type": "key", "keys": "return"]]])
+        XCTAssertEqual(result["success"] as? Bool, false)
+        XCTAssertTrue(d.done.isEmpty)
+    }
+    func testApprovalDoesNotFollowAChangedTarget() async {
+        let d = FakeDesktop(), ui = FakeUI(), agent = Agent(desktop: d, ui: ui)
+        ui.answer = true
+        ui.onConfirm = { d.ctx.targetLabel = "Another document" }
+        let result = await agent.run(tool: "act", ["actions": [["type": "key", "keys": "cmd+delete"]]])
+        XCTAssertEqual(result["success"] as? Bool, false)
+        XCTAssertTrue(d.done.isEmpty)
+    }
     func testApprovedBatchRuns() async {
         let d = FakeDesktop(), u = FakeUI(), a = Agent(desktop: d, ui: u); u.answer = true
         _ = await a.run(tool: "act", ["actions": [["type": "key", "keys": "cmd+delete"], ["type": "wait"]]])
@@ -125,6 +200,36 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(d.briefWaits, 1)
         let text = (r["contentItems"] as! [[String: Any]])[0]["text"] as! String
         XCTAssertTrue(text.contains("2. click: ok -> Button \"Save\" in Example"), text)
+    }
+    func testSpeculativeCaptureCannotAdvanceModelReference() async throws {
+        let d = FakeDesktop(), b = FakeBackend()
+        b.primes = true
+        let a = Agent(desktop: d, ui: FakeUI()) { b }
+        try await a.warmUp()
+        d.changedTarget = "a dialog appeared"
+        await a.prepare()
+        XCTAssertEqual(d.changedTarget, "a dialog appeared")
+    }
+    func testChangedTargetSkipsBatchAndReturnsFreshView() async {
+        let d = FakeDesktop(), a = Agent(desktop: d, ui: FakeUI())
+        _ = await a.run(tool: "look", [:])
+        d.changedTarget = "the click target changed"
+        let batch: [String: Any] = ["actions": [["type": "click", "x": 40, "y": 50], ["type": "type", "text": "hello"]]]
+        let result = await a.run(tool: "act", batch)
+        XCTAssertTrue(d.done.isEmpty)
+        XCTAssertEqual(result["success"] as? Bool, false)
+        let items = result["contentItems"] as! [[String: Any]]
+        XCTAssertTrue((items[0]["text"] as! String).contains("the click target changed"))
+        XCTAssertTrue((items[1]["imageUrl"] as! String).hasSuffix("Ag=="))
+        _ = await a.run(tool: "act", batch)
+        XCTAssertEqual(d.done.map(\.kind), [.click, .type])
+    }
+    func testFocusTheftBetweenClickAndType() async {
+        let d = FakeDesktop(), agent = Agent(desktop: d, ui: FakeUI())
+        d.duringSettle = { d.ctx.appName = "Unrelated window" }
+        let result = await agent.run(tool: "act", ["actions": [["type": "click", "x": 20, "y": 50], ["type": "type", "text": "private"]]])
+        XCTAssertEqual(result["success"] as? Bool, false)
+        XCTAssertEqual(d.done.map(\.kind), [.click])
     }
     func testDoesNotTypeIntoAnAppThatJumpedInFront() async {
         let d = FakeDesktop(), a = Agent(desktop: d, ui: FakeUI())
@@ -187,9 +292,162 @@ final class CoreTests: XCTestCase {
         let s = CodexClient.split(Agent.result("ok", image: Data([1, 2])))
         XCTAssertEqual(s.images.count, 1); XCTAssertEqual(s.items.count, 1); XCTAssertEqual(s.items[0]["text"] as? String, "ok")
     }
+    func testPromptContinuationWaitsForInsertionToFinish() async {
+        let b = FakeBackend(), d = FakeDesktop(); b.hold = true
+        let agent = Agent(desktop: d, ui: FakeUI()) { b }
+        await agent.submit(Agent.promptRequest("Consider public release", continuing: false), drafting: true)
+        d.onPreview = {
+            d.onPreview = nil
+            await agent.submit(Agent.promptRequest("Mention dictation too", continuing: true), drafting: true)
+        }
+        _ = await agent.run(tool: "act", ["actions": [["type": "type", "text": "Is Freehand ready for public release?"]]])
+        XCTAssertEqual(d.done.map(\.text), ["Is Freehand ready for public release?"])
+        XCTAssertEqual(b.turns.count, 1)
+        await agent.notified("turn/completed", ["threadId": "t1", "turn": ["id": "u0", "status": "completed"]])
+        XCTAssertEqual(b.turns.count, 2)
+        XCTAssertTrue(b.turns.last?.text.contains("Mention dictation too") == true)
+        _ = await agent.run(tool: "act", ["actions": [["type": "type", "text": "Consider dictation too."]]])
+        XCTAssertEqual(d.done.compactMap(\.text).joined(), "Is Freehand ready for public release? Consider dictation too")
+    }
+    func testDraftPartsJoinIntoSentences() async {
+        let b = FakeBackend(), d = FakeDesktop(); b.hold = true
+        let agent = Agent(desktop: d, ui: FakeUI()) { b }
+        for (i, part) in ["Run all the tests.", "and fix whatever fails.", " Do not push anything.", ", for now."].enumerated() {
+            await agent.submit(Agent.promptRequest("x", continuing: i > 0), drafting: true)
+            _ = await agent.run(tool: "act", ["actions": [["type": "type", "text": part]]])
+            await agent.notified("turn/completed", ["threadId": "t1", "turn": ["id": "u\(i)", "status": "completed"]])
+        }
+        XCTAssertEqual(d.done.compactMap(\.text).joined(), "Run all the tests and fix whatever fails. Do not push anything, for now")    }
+    func testPromptIntroductionInTheMiddleOfASentence() async {
+        var cues: [Cue] = []
+        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, _ in t.contains("prompt") ? .prompt : .act })
+        c.onCue = { if case .caption = $0 { return }; cues.append($0) }
+        for _ in 1...2 { await c.take("Open the terminal and", final: false) }
+        await c.take("Open the terminal and start writing this prompt, ask it whether the importer is fixed.", final: true)
+        XCTAssertEqual(cues, [.request("Open the terminal", whole: "Open the terminal", first: true, more: true), .draft("start writing this prompt, ask it whether the importer is fixed.", continuing: false)])
+    }
+    func testAFinishedPhraseDuringATaskIsNeverHeldBack() async {
+        var cues: [Cue] = [], doing: String? = "adding to basket"
+        let c = Conversation(transcribe: { _ in "" }, classify: { _, _, _, _ in .wait })
+        c.onCue = { if case .caption = $0 { return }; cues.append($0) }
+        c.status = { (doing, nil) }
+        await c.take("No wait, make that medium.", final: true)
+        doing = nil
+        await c.take("Open the", final: true)
+        XCTAssertEqual(cues, [.request("No wait, make that medium.", whole: "No wait, make that medium.", first: true, more: false), .unfinished("Open the")])
+    }
+    func testAShortcutIsReadInEveryShapeModelsSendIt() throws {
+        for keys in ["ctrl+c", ["ctrl", "c"], "\"ctrl+c\"", "[\"ctrl\", \"c\"]"] as [Any] {
+            XCTAssertEqual(try Action.parse(["type": "key", "keys": keys]).keys, "ctrl+c")
+        }
+        XCTAssertEqual(try Action.parse(["type": "key", "keys": "["]).keys, "[")
+        XCTAssertEqual(try Action.parse(["type": "key", "keys": "1"]).keys, "1")
+    }
+    func testAZoomStaysOnScreenAndSaysWhereItIs() {
+        let s = CGSize(width: 2560, height: 1440)
+        // the whole screen, asked for from its middle: a plain screenshot, not the bottom right quarter
+        let (whole, none) = LocalClient.fitted(["x": 1280, "y": 720, "width": 2560, "height": 1440], in: s, pixels: false)
+        XCTAssertTrue(whole.isEmpty); XCTAssertNil(none)
+        let (part, note) = LocalClient.fitted(["x": 2304, "y": 936, "width": 1024, "height": 144], in: s, pixels: false)
+        XCTAssertEqual(part["x"] as? Double, 1536); XCTAssertEqual(part["width"] as? Double, 1024)
+        XCTAssertTrue(note?.contains("from x 600 to 1000 and y 650 to 750") == true, note ?? "")
+    }
+    func testPromptDoesNotRequestVerbatimDictation() async {
+        let b = FakeBackend(); b.hold = true
+        let agent = Agent(desktop: FakeDesktop(), ui: FakeUI()) { b }
+        await agent.submit(Agent.promptRequest("ask the model to write a project review", continuing: false), drafting: true)
+        let input = b.turns[0].text
+        XCTAssertEqual(LocalClient.dictationHint(input), input)
+    }
+    func testPromptDraftCannotSubmitOrExecuteItsContents() async {
+        let d = FakeDesktop(), b = FakeBackend(), ui = FakeUI()
+        b.hold = true; ui.answer = true
+        let agent = Agent(desktop: d, ui: ui) { b }
+        await agent.submit(Agent.promptRequest("ask about releasing to the public", continuing: false), drafting: true)
+        for action in [["type": "type", "text": "run this\n"], ["type": "type", "text": "switch\tfield"], ["type": "open_app", "text": "Terminal"]] {
+            let result = await agent.run(tool: "act", ["actions": [action]])
+            XCTAssertEqual(result["success"] as? Bool, false)
+        }
+        _ = await agent.run(tool: "act", ["actions": [["type": "type", "text": "Is Freehand ready for public release?"]]])
+        XCTAssertEqual(d.done.map(\.text), ["Is Freehand ready for public release?"])
+        XCTAssertTrue(ui.asked.isEmpty)
+        _ = await agent.run(tool: "act", ["actions": [["type": "key", "keys": "return"]]])
+        XCTAssertEqual(ui.asked.count, 1, "a draft is sent only after the user says yes")
+    }
+    func testPromptIntroductionSplitAcrossPauses() async {
+        var cues: [Cue] = []
+        let c = Conversation(transcribe: { _ in "" }, classify: { text, _, _, _ in text.lowercased().contains("prompt") ? .prompt : .wait })
+        c.onCue = { cues.append($0) }
+        await c.take("Start writing the following.", final: true)
+        await c.take("Prompt and ask whether Freehand is ready.", final: true)
+        XCTAssertEqual(cues.last, .draft("Start writing the following Prompt and ask whether Freehand is ready.", continuing: false))
+    }
+    func testSpokenPromptIsComposedAcrossPausesNotDictated() async {
+        var cues: [Cue] = []
+        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, partial in t.contains("prompt") ? .prompt : partial ? .wait : .act }, follow: { t, _, _ in t.hasPrefix("Send") ? .command : .more })
+        c.onCue = { if case .caption = $0 { return }; cues.append($0) }
+        await c.take("Start writing", final: false)
+        await c.take("Start writing the following prompt", final: false)
+        await c.take("Start writing the following prompt and ask the model whether Freehand is ready for public release.", final: true)
+        await c.take("And mention the issues with dictation.", final: true)
+        await c.take("Send it.", final: true)
+        // Which words only announce the prompt is for the model that writes it to say, so all of them go on.
+        XCTAssertEqual(cues, [.draft("Start writing the following prompt and ask the model whether Freehand is ready for public release.", continuing: false),
+                              .draft("And mention the issues with dictation.", continuing: true),
+                              .request("Send it.", whole: "Send it.", first: true, more: false)])
+    }
+    /// What a phrase is while text is being dictated is the model's call: more text, a change to it, a new command, the end, or not for Freehand.
+    func testWordsDuringDictationGoWhereTheModelSaysTheyBelong() async {
+        nonisolated(unsafe) var cues: [Cue] = [], seen: [[String]] = []
+        let kinds: [String: Follow] = ["and the footer too.": .more, "No, the header, not the footer.": .change, "Not the diff, the whole branch.": .change, "He never answers.": .ignore, "Open the notes app.": .command, "That's everything.": .done]
+        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, _ in t.contains("prompt") ? .prompt : .act }, follow: { t, about, last in seen.append([t, about, last]); return kinds[t] ?? .more })
+        c.onCue = { if case .caption = $0 { return }; cues.append($0) }
+        await c.take("Type fix the login page.", final: true)
+        for s in ["and the footer too.", "No, the header, not the footer.", "He never answers.", "Open the notes app.", "and the footer too."] { await c.take(s, final: true) }
+        XCTAssertEqual(cues.dropFirst(), [.more("and the footer too.", dictation: true), .change("No, the header, not the footer.", draft: false), .ignored,
+                                          .request("Open the notes app.", whole: "Open the notes app.", first: true, more: false),
+                                          .request("and the footer too.", whole: "and the footer too.", first: true, more: false)], "after a command the dictation is over")
+        XCTAssertEqual(seen[1], ["No, the header, not the footer.", "Type fix the login page.", "and the footer too."], "the model is told what is being dictated and its latest words")
+        cues = []
+        await c.take("Start writing the following prompt and ask it to review the diff.", final: true)
+        for s in ["Not the diff, the whole branch.", "That's everything.", "and the footer too."] { await c.take(s, final: true) }
+        XCTAssertEqual(cues, [.draft("Start writing the following prompt and ask it to review the diff.", continuing: false), .change("Not the diff, the whole branch.", draft: true), .ignored,
+                              .request("and the footer too.", whole: "and the footer too.", first: true, more: false)])
+        XCTAssertEqual(seen.last?[1], Conversation.promptTopic)
+    }
+    func testADraftCanBeEmptiedOnlyToRewriteIt() {
+        var k = Action(.key); k.keys = "ctrl+c"
+        var t = TaskCoordinator(); let ctx = SafetyContext(appName: "Terminal")
+        t.begin(drafting: true, appending: true)
+        if case .block = t.assess(k, ctx) {} else { XCTFail("adding to a draft never empties it") }
+        t.begin(drafting: true, rewriting: true)
+        if case .block = t.assess(k, ctx) { XCTFail("a rewrite may empty the input") }
+        k.keys = "return"
+        if case .block = t.assess(k, ctx) { XCTFail("sending is for the usual check to ask about, not refused outright") }
+    }
+    func testPromptIdeasAreNotDesktopCommandsAndExpire() async {
+        var cues: [Cue] = []
+        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, _ in t.contains("prompt") ? .prompt : .ignore })
+        c.onCue = { if case .caption = $0 { return }; cues.append($0) }
+        let t = Date()
+        await c.take("Start the following prompt.", final: true, now: t)
+        await c.take("Don't send it to production.", final: true, now: t.addingTimeInterval(1))
+        await c.take("It needs another test.", final: true, now: t.addingTimeInterval(23))
+        XCTAssertEqual(cues, [.draft("Start the following prompt.", continuing: false), .draft("Don't send it to production.", continuing: true), .ignored])
+    }
+    func testPromptStarterWaitsForContentEvenDuringDictation() async {
+        var cues: [Cue] = []
+        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, _ in t.contains("prompt") ? .prompt : .act }, follow: { t, _, _ in t.contains("prompt") ? .command : .more })
+        c.onCue = { if case .caption = $0 { return }; cues.append($0) }
+        await c.take("Type hello.", final: true)
+        cues.removeAll()
+        await c.take("Start writing the following prompt.", final: true)
+        await c.take("Why is the editor slow?", final: true)
+        XCTAssertEqual(cues, [.draft("Start writing the following prompt.", continuing: false), .draft("Why is the editor slow?", continuing: true)])
+    }
     func testDictationGoesOnAfterAPause() async {
         nonisolated(unsafe) var cues: [Cue] = []
-        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, _ in t.hasPrefix("Type") || t.hasPrefix("Open") ? .act : .ignore })
+        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, _ in t.hasPrefix("Type") || t.hasPrefix("Open") || t.hasPrefix("Send") ? .act : .ignore }, follow: { t, _, _ in t.hasPrefix("Send") ? .command : .more })
         c.onCue = { if case .caption = $0 { return }; cues.append($0) }
         let t = Date()
         await c.take("Type fix the login page.", final: true, now: t)
@@ -260,6 +518,9 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(h.toModel("e1 Button \"Save\" at 720,931"), "e1 Button \"Save\" at 500,1000")
         let hist = (0..<5).map { LocalClient.user("\($0)", "data:") }
         XCTAssertEqual(LocalClient.trimmed(hist, keep: 3, limit: 3).filter { $0["content"] is String }.count, 2)
+        // Large screenshots fill the server's context sooner, so fewer of them are kept.
+        let p = LocalProfile()
+        XCTAssertEqual(p.limit(for: CGSize(width: 1440, height: 931)), 8); XCTAssertEqual(p.limit(for: CGSize(width: 2560, height: 1440)), 5); XCTAssertEqual(p.limit(for: CGSize(width: 2560, height: 1655)), 4)
     }
     func testHoloCallsAreGroupedInOrder() {
         let g = LocalClient.grouped([("1", "click", ["x": 1, "y": 2]), ("2", "type", ["text": "a"]), ("3", "read_ui", [:]), ("4", "key", ["keys": "return"]), ("5", "answer", ["content": "ok"])])

@@ -12,7 +12,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
 
 @MainActor final class App: NSObject, NSApplicationDelegate {
     let overlay = Overlay(), desktop = MacDesktop(), monitor = TakeoverMonitor(), listener = Listener(), ollama = OllamaServer(), gate = Gate(), transcriber = Transcriber()
-    lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate, desktop] in await judge(gate, desktop, $0, $1, $2, $3) })
+    lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate, desktop] in await judge(gate, desktop, $0, $1, $2, $3) }, follow: { [gate] in await gate.follow($0, dictating: $1, last: $2) })
     var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
     var live = false, busy = false, idle: Timer?, lastUseful = Date()
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
@@ -176,6 +176,12 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             if !first { t += "\n(Continues the same sentence. All of it: \"\(whole)\". Earlier parts are already with you.)" }
             else if more { t += "\n(Heard so far; the user is still talking and may add to this.)" }
             asked = whole.hasSuffix("?"); begin(t, shown: whole, whole: first ? nil : whole)
+        case .draft(let words, let continuing):
+            lastUseful = Date(); asked = false
+            begin(Agent.promptRequest(words, continuing: continuing), shown: words, drafting: true)
+        case .change(let words, let draft):
+            lastUseful = Date(); asked = false; log("change")
+            begin(Agent.changeRequest(words, draft: draft), shown: words, drafting: draft)
         case .more(let s, let dictation):
             lastUseful = Date(); pieces += 1; log("more\(dictation ? " dictation" : "")")
             if overlay.isConfirming { tooEarly = true; overlay.answer(false) } // asked too soon: there is more to add first
@@ -203,14 +209,14 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         guard monitor.isLive else { overlay.show(.error, "Can’t watch for Esc, so I won’t start", "Re-add Freehand under Accessibility", hideAfter: 8); if oneShot != nil { exit(2) }; return false }
         return true
     }
-    func begin(_ text: String, shown: String? = nil, dictation: Bool = false, whole: String? = nil) {
+    func begin(_ text: String, shown: String? = nil, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) {
         guard ready() else { return }
-        if overlay.isConfirming { Task { await agent.submit(text) }; return } // passed on; approving takes a clear yes (Gate.reply), ⌃⌥Y or the button
+        if overlay.isConfirming { Task { await agent.submit(text, drafting: drafting) }; return } // passed on; approving takes a clear yes (Gate.reply), ⌃⌥Y or the button
         if !busy { overlay.clearNote(); tokens = (0, 0, 0); t0 = Date(); doing = "thinking" }
         request = shown ?? text; busy = true
         overlay.show(.busy, request, "Thinking   ·   Esc to stop")
         monitor.arm(true)
-        Task { await agent.submit(text, dictation: dictation, whole: whole) }
+        Task { await agent.submit(text, dictation: dictation, whole: whole, drafting: drafting) }
     }
     func stop() {
         overlay.answer(false); monitor.arm(false)

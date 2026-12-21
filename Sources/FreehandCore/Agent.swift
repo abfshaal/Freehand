@@ -3,8 +3,10 @@ import Foundation
 /// Set when the user stops or takes over. Checked between and inside actions.
 public final class StopFlag: @unchecked Sendable {
     private let lock = NSLock(); private var stopped = false
-    public init() {}
-    public var isSet: Bool { lock.withLock { stopped } }
+    private let parents: (StopFlag, StopFlag)?
+    public init() { parents = nil }
+    init(_ task: StopFlag, _ revision: StopFlag) { parents = (task, revision) }
+    public var isSet: Bool { lock.withLock { stopped } || parents?.0.isSet == true || parents?.1.isSet == true }
     public func set() { lock.withLock { stopped = true } }
     public func clear() { lock.withLock { stopped = false } }
 }
@@ -13,18 +15,29 @@ public struct Stopped: Error { public init() {} }
 
 public protocol Desktop: Sendable {
     func context(for a: Action) async -> SafetyContext
+    /// Present the pointer or badge before the last live check, never after it.
+    func previewAction(_ a: Action, stop: StopFlag) async throws
     /// Returns a short result for the model.
     func perform(_ a: Action, stop: StopFlag) async throws -> String
     /// Wait for the screen to stop changing. Brief is used between batched actions.
     func settle(brief: Bool) async
     /// JPEG of the screen, or of a region (in screenshot pixels) at full resolution.
     func screenshot(region: CGRect?) async throws -> Data
+    /// A speculative frame must not replace the reference for actual actions.
+    func preview() async throws -> Data
+    /// A reason to discard a model action based on the previous full-screen view.
+    func changeSinceScreenshot(for a: Action) async -> String?
     func readUI(query: String?) async -> String
     func situation() async -> String
     /// For requests that need no model. nil: always ask the model.
     func scene() async -> Scene?
 }
-extension Desktop { public func scene() async -> Scene? { nil } }
+extension Desktop {
+    public func scene() async -> Scene? { nil }
+    public func previewAction(_ a: Action, stop: StopFlag) async throws {}
+    public func preview() async throws -> Data { try await screenshot(region: nil) }
+    public func changeSinceScreenshot(for a: Action) async -> String? { nil }
+}
 
 public protocol AgentUI: Sendable {
     func show(_ event: AgentEvent)
@@ -59,18 +72,16 @@ public actor Agent {
     private var codex: Backend?
     private var threadID: String?, turnID: String?, lastUse = Date.distantPast
     private var warming: Task<Void, Error>?
-    private var seenApp = "" // front app when the model last saw the screen
-    /// Tests set this so nothing outside the named app can be touched.
-    private let onlyApp = ProcessInfo.processInfo.environment["FREEHAND_ONLY_APP"]
-    private var reply = "", working = false, declined = false
+    private var coordinator = TaskCoordinator()
+    private var reply = "", working = false
     private var context = 0 // size of the conversation at the last call
     private let limit: Int // above this, the next request gets a new conversation that starts from notes
     private var past: [Past] = [], task: Past?, unread = false // unread: this conversation has not been given the notes yet
-    private var queued: [(text: String, dictation: Bool, whole: String?)] = [] // said before the model had even started
+    private var queued: [(text: String, dictation: Bool, whole: String?, drafting: Bool)] = [] // said before the model had even started
     private var typedInto: String?   // the terminal session that quick dictation goes to
-    private var wasQuick = false     // the last request needed no model
+    private var wasQuick = false, runningDirect = false
     private var untold = 0           // requests finished without the model, which it has not heard about yet
-    private var primed: (shot: Data, at: Date)?, priming = false // a screenshot the local model is already reading
+    private var priming = false
     private var stale: String? // a turn that ended before its ending was announced
     public nonisolated let stopFlag = StopFlag()
 
@@ -115,29 +126,48 @@ public actor Agent {
             ])
             threadID = (r["thread"] as? [String: Any])?["id"] as? String
             if threadID == nil { throw CodexError(message: "codex did not open a conversation") }
-            context = 0; unread = true; primed = nil
+            context = 0; unread = true
             if codex!.primes, let id = threadID { Task { [codex] in _ = try? await codex?.request("turn/prime", ["threadId": id]) } } // reads the instructions once, ahead of the first request
         }
     }
 
+    static let draftHeader = "[Freehand: compose a prompt, not verbatim dictation]", draftMore = "Continue the same draft.", draftAgain = "Rewrite the draft."
+    /// The user wants what was typed for them changed: a prompt being drafted, or text they dictated.
+    public static func changeRequest(_ words: String, draft: Bool) -> String {
+        guard draft else { return "\(words)\n(The user is changing the text you just typed for them, not adding to it. Do not type these words themselves. Click in that text, select all of it with cmd+a (in a terminal that does nothing: press ctrl+c once instead, which empties what is typed there), and type it again in full with the change, keeping everything else that was there. If this is clearly a new command instead, do that.)" }
+        return "\(draftHeader) \(draftAgain) The user is changing the prompt that is already in the focused input. First empty that input with one key action (ctrl+c, pressed once, in a terminal, where cmd+a and delete do nothing; cmd+a anywhere else), then type the whole corrected prompt on one line with the type action. Keep everything the user did not change. Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nThe change: \(words)"
+    }
+    public static func promptRequest(_ words: String, continuing: Bool) -> String {
+        let part = continuing ? "\(draftMore) Type only the new material, which is added after what is already there; never repeat existing text. Begin with a small letter if it carries on the last sentence." : "Compose a clear prompt addressed directly to the other AI."
+        return "\(draftHeader) \(part) Use only the type action to insert one line in the currently focused input. If no input is focused, ask the user to focus it. Turn the spoken ideas into natural wording and preserve all details. Leave out filler, the words that only announce the prompt (such as ‘start writing this prompt’) and framing such as ‘ask the model’. If the words announce a prompt but say nothing yet of what it should contain, type nothing and answer ‘Go on.’ Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nSpoken ideas: \(words)"
+    }
+
     /// A new request, or a correction if one is already running.
     /// whole: the sentence so far, if text is only the rest of a sentence that is already under way.
-    public func submit(_ text: String, dictation: Bool = false, whole: String? = nil) async {
+    public func submit(_ text: String, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) async {
         do {
             if working, !stopFlag.isSet {
-                guard let t = turnID else { queued.append((text, dictation, whole)); return }
+                // A new phrase is additive, not a correction that should cut off typing.
+                if drafting { queued.append((text, dictation, whole, true)); return } // after what is being done now, also when that is not a draft: "open the terminal and start writing the following prompt …"
+                guard let t = turnID else {
+                    queued.append((text, dictation, whole, drafting))
+                    if runningDirect, !dictation { coordinator.revise() }
+                    return
+                }
                 // Fails if the task finished a moment ago; then this becomes a new request.
+                coordinator.revise()
+                coordinator.drafting = false // "send it" while the draft is still being typed is a request like any other
                 if await steer(text, t) { task?.said.append(text); return }
                 if stopFlag.isSet { return }
                 stale = t
             }
             endTask(reply) // only if its ending was never announced
-            working = true; queued = []; reply = ""; declined = false; turnID = nil
+            working = true; queued = []; reply = ""; coordinator.begin(drafting: drafting, appending: text.contains(Self.draftMore), rewriting: text.contains(Self.draftAgain)); turnID = nil
             stopFlag.clear(); ui.show(.thinking)
             freshen()
             lastUse = Date(); task = Past(said: [text])
             // "Go to freefall" may already be done when "session and type …" follows. Going there again does no harm, so take the sentence as one.
-            if await quick(wasQuick ? whole ?? text : text, dictation: dictation) { wasQuick = true; return await drain() }
+            if !drafting, await quick(wasQuick ? whole ?? text : text, dictation: dictation) { wasQuick = true; return await drain() }
             if stopFlag.isSet { return }
             typedInto = nil; wasQuick = false
             async let shot = desktop.screenshot(region: nil)
@@ -146,10 +176,8 @@ public actor Agent {
             await noteFront()
             ui.show(.trace(await now))
             let notes = Past.digest(unread ? past : past.suffix(untold))
-            var image = try await shot
-            // The model has already read the earlier picture; if nothing has changed since, using it again saves seconds.
-            if let p = primed, Date().timeIntervalSince(p.at) < 20, LocalClient.same(Self.dataURL(p.shot), Self.dataURL(image), by: 24) { image = p.shot }
-            primed = nil
+            // The model must see the exact frame used for target validation.
+            let image = try await shot
             let input = [Self.text("\(notes)\(text)\n\n[\(await now)]"), ["type": "image", "url": Self.dataURL(image)]]
             if stopFlag.isSet { working = false; return }
             let r = try await codex!.request("turn/start", ["threadId": threadID!, "effort": effort, "input": input])
@@ -157,7 +185,7 @@ public actor Agent {
             let id = (r["turn"] as? [String: Any])?["id"] as? String
             if working { turnID = id }
             if stopFlag.isSet, let id { await interrupt(id); return }
-            await drain()
+            if !drafting { await drain() }
         } catch {
             working = false; turnID = nil; queued = []
             ui.show(.failed(error.localizedDescription))
@@ -166,7 +194,7 @@ public actor Agent {
 
     private func drain() async {
         let waiting = queued; queued = []
-        if !waiting.isEmpty { await submit(waiting.map(\.text).joined(separator: "\n"), dictation: waiting.allSatisfy(\.dictation), whole: waiting.last?.whole) }
+        if !waiting.isEmpty { await submit(waiting.map(\.text).joined(separator: "\n"), dictation: waiting.allSatisfy(\.dictation), whole: waiting.last?.whole, drafting: waiting.contains(where: \.drafting)) }
     }
     /// After a long break, or once the conversation is long, the next request starts a new one.
     private func freshen() {
@@ -180,24 +208,25 @@ public actor Agent {
         guard !working, !priming, codex?.primes == true else { return }
         priming = true; defer { priming = false }
         freshen()
-        guard (try? await warmUp()) != nil, let shot = try? await desktop.screenshot(region: nil), !working, let threadID, let codex else { return }
-        primed = (shot, Date())
+        guard (try? await warmUp()) != nil, let shot = try? await desktop.preview(), !working, let threadID, let codex else { return }
         Task { _ = try? await codex.request("turn/prime", ["threadId": threadID, "url": Self.dataURL(shot)]) }
     }
 
     /// Does a request without the model if it can only mean one thing (Quick). The same safety checks apply. false: ask the model.
     private func quick(_ text: String, dictation: Bool) async -> Bool {
-        guard let scene = await desktop.scene() else { return false }
-        let said = String(text.prefix { !$0.isNewline }) // Freehand's own hints start on a new line
-        var found = Quick.plan(said, scene, continuing: dictation, typedInto: typedInto)
-        if found == nil, !dictation, !scene.terminal, let name = Quick.clickTarget(said), let a = Quick.control(name, in: await desktop.readUI(query: name)) { found = Quick.Plan([a], "") }
-        guard let plan = found, !stopFlag.isSet else { return false }
+        guard let (plan, route) = await TaskCoordinator.directPlan(text, desktop: desktop, dictation: dictation, typedInto: typedInto), !stopFlag.isSet else { return false }
+        let planRevision = coordinator.revision
+        runningDirect = true; defer { runningDirect = false }
         await noteFront()
-        let (log, ok) = await runBatch(plan.actions)
+        let (log, ok) = planRevision.isSet ? ("", false) : await runBatch(plan.actions, route: route)
         if stopFlag.isSet { return true }
+        if planRevision.isSet {
+            working = false; untold += 1; endTask("Interrupted by a correction")
+            return true // drain the replacement; never retry the obsolete command through vision
+        }
         let typed = plan.actions.contains { $0.text != nil && $0.kind == .session }
         // A click or a key that did not work out is worth another try with the model. Text for a terminal is not: it could land in the wrong place, or twice.
-        if !ok, !typed, !declined, !log.contains("BLOCKED") { task?.did = []; return false }
+        if !ok, !typed, !coordinator.declined, !log.contains("BLOCKED") { task?.did = []; return false }
         ui.show(.trace("quick: \(log)"))
         typedInto = ok && !plan.reply.hasPrefix("Sent") ? (typed ? plan.session : typedInto == plan.session ? typedInto : nil) : nil
         let end = ok ? plan.reply : LocalClient.problem(log) ?? "Not done"
@@ -224,7 +253,7 @@ public actor Agent {
 
     public func stop() async {
         guard working else { return }
-        stopFlag.set(); working = false; endTask("(The user stopped this before it was finished)")
+        stopFlag.set(); coordinator.revise(); working = false; endTask("(The user stopped this before it was finished)")
         ui.show(.stopped)
         if let t = turnID { await interrupt(t) }
     }
@@ -243,7 +272,7 @@ public actor Agent {
         if working { working = false; ui.show(.failed("Codex stopped. \(tail.suffix(200))")) }
     }
 
-    func notified(_ method: String, _ p: [String: Any]) {
+    func notified(_ method: String, _ p: [String: Any]) async {
         guard p["threadId"] as? String == threadID else { return }
         switch method {
         case "item/completed":
@@ -264,7 +293,11 @@ public actor Agent {
             if turn["status"] as? String == "failed" {
                 endTask("(This failed before it was finished)")
                 ui.show(.failed((turn["error"] as? [String: Any])?["message"] as? String ?? "The model request failed"))
-            } else { endTask(reply); ui.show(.done(reply)) }
+            } else {
+                endTask(reply)
+                if !queued.isEmpty, !stopFlag.isSet { return await drain() }
+                ui.show(.done(reply))
+            }
             if context > limit { compact(); Task { try? await self.warmUp() } } // ready before the next request
         default: break
         }
@@ -288,6 +321,7 @@ public actor Agent {
             case "look":
                 var region: CGRect?
                 if let x = num("x"), let y = num("y"), let w = num("width"), let h = num("height"), w > 4, h > 4 { region = CGRect(x: x, y: y, width: w, height: h) }
+                if region == nil { await noteFront() }
                 return Self.result(region == nil ? "Current screen" : "Zoomed region", image: try await desktop.screenshot(region: region))
             case "read_ui":
                 if args["quiet"] == nil { ui.show(.acting("reading controls")) }
@@ -308,37 +342,50 @@ public actor Agent {
 
     private func noteFront() async {
         let c = await desktop.context(for: Action(.wait))
-        seenApp = c.appName
+        coordinator.seenApp = c.appName
     }
 
-    private func runBatch(_ actions: [Action]) async -> (String, Bool) {
+    private func runBatch(_ actions: [Action], route: TaskCoordinator.Route = .vision) async -> (String, Bool) {
+        let cancelled = StopFlag(stopFlag, coordinator.revision)
         var log: [String] = []
-        for (i, a) in actions.enumerated() {
-            if stopFlag.isSet { break }
+        for (i, given) in actions.enumerated() {
+            if cancelled.isSet { return ((log + ["Task interrupted. Replan from the latest request."]).joined(separator: "\n"), false) }
+            let a = coordinator.spaced(given)
             // Checked just before each action, because earlier ones change what is in front.
             let ctx = await desktop.context(for: a)
-            let inputs: Set<Action.Kind> = [.click, .drag, .scroll, .type, .key, .press, .setValue, .menu, .window, .session]
-            if let onlyApp, inputs.contains(a.kind) ? ctx.appName != onlyApp : ![.wait, .say, .highlight].contains(a.kind) {
-                return ((log + ["\(i + 1). BLOCKED: test run is limited to \(onlyApp), but this would hit \(ctx.appName)"]).joined(separator: "\n"), false)
-            }
-            // Never type into an app that jumped in front after the model last looked.
-            if i == 0, [.type, .key].contains(a.kind), !seenApp.isEmpty, ctx.appName != seenApp {
-                return ("1. NOT RUN: the front app changed from \(seenApp) to \(ctx.appName). Look at the new screenshot first.", false)
-            }
-            switch Safety.assess(a, ctx) {
+            if let why = coordinator.stale(a, ctx) { return ((log + ["\(i + 1). NOT RUN: \(why) Remaining actions skipped."]).joined(separator: "\n"), false) }
+            switch coordinator.assess(a, ctx) {
             case .allow: break
             case .block(let why): return ((log + ["\(i + 1). BLOCKED: \(why). Remaining actions skipped."]).joined(separator: "\n"), false)
             case .confirm(let why):
-                if declined { return ((log + ["\(i + 1). The user already declined in this task. Stop and report."]).joined(separator: "\n"), false) }
+                if coordinator.declined { return ((log + ["\(i + 1). The user already declined in this task. Stop and report."]).joined(separator: "\n"), false) }
                 let yes = await ui.confirm(why)
                 if stopFlag.isSet { return (log.joined(separator: "\n"), false) }
                 guard let yes else { return ((log + ["\(i + 1). NOT RUN: the user is still talking. Their new words are in this conversation. Deal with those first, then do this step if it is still wanted."]).joined(separator: "\n"), false) }
-                if !yes { declined = true; task?.did.append("the user DECLINED: \(why)"); return ((log + ["\(i + 1). The user DECLINED: \(why). Stop and report."]).joined(separator: "\n"), false) }
+                if !yes { coordinator.declined = true; task?.did.append("the user DECLINED: \(why)"); return ((log + ["\(i + 1). The user DECLINED: \(why). Stop and report."]).joined(separator: "\n"), false) }
+                guard await desktop.context(for: a) == ctx else {
+                    return ((log + ["\(i + 1). NOT RUN: target changed during approval. Review the new screenshot."]).joined(separator: "\n"), false)
+                }
+            }
+            guard !cancelled.isSet else { return (log.joined(separator: "\n"), false) }
+            do { try await desktop.previewAction(a, stop: cancelled) }
+            catch { return ((log + ["\(i + 1). Preview interrupted: \(error)"]).joined(separator: "\n"), false) }
+            if let change = await route.change(for: a, on: desktop) {
+                return ((log + ["\(i + 1). NOT RUN: \(change). Remaining actions skipped. Replan from the new screenshot."]).joined(separator: "\n"), false)
+            }
+            guard !cancelled.isSet else {
+                return ((log + ["NOT RUN: task interrupted. Replan from the latest request."]).joined(separator: "\n"), false)
             }
             ui.show(.acting(a.summary))
             do {
-                log.append("\(i + 1). \(a.kind.rawValue): \(try await desktop.perform(a, stop: stopFlag))\(Self.target(a, ctx))")
+                log.append("\(i + 1). \(a.kind.rawValue): \(try await desktop.perform(a, stop: cancelled))\(Self.target(a, ctx))")
                 if let s = Self.note(a, ctx) { task?.did.append(s) }
+                coordinator.typed(given)
+                // The app expected in front is fixed here, not after settling: an unrelated window may appear in that interval.
+                // A click brings the app it landed on to the front, but not at once, so that app is taken from the target.
+                if i + 1 < actions.count, a.canChangeFocus {
+                    if [.click, .drag].contains(a.kind) { coordinator.seenApp = ctx.appName } else { await noteFront() }
+                }
                 // Menus and popups swallow clicks while they animate away.
                 if i < actions.count - 1, [.click, .drag, .key, .press, .menu, .setValue, .window, .session].contains(a.kind) { await desktop.settle(brief: true) }
             }

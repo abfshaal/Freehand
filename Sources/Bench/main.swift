@@ -22,6 +22,17 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
     @discardableResult func js(_ s: String) async -> Any? { do { return try await web.evaluateJavaScript(s) } catch { print("JS error in \(s.prefix(90)): \(error)"); return nil } }
     func call(_ f: String, _ a: Any...) async -> String { await js("sim.\(f)(\(a.map(lit).joined(separator: ",")))") as? String ?? "" }
 
+    // The original model benchmark deliberately asks the model every time.
+    // --routes measures the full app pipeline, including direct and AX commands.
+    func scene() async -> Scene? {
+        guard CommandLine.arguments.contains("--routes") else { return nil }
+        let ctx = await ctx(Action(.wait))
+        var s = Scene()
+        s.app = ctx.appName; s.bundleID = ctx.bundleID; s.browser = s.app == "Safari"
+        s.apps = Set((await js("Object.keys(BID)") as? [String] ?? []).map { $0.lowercased() })
+        s.centre = CGPoint(x: Self.size.width / 2, y: Self.size.height / 2)
+        return s
+    }
     nonisolated func context(for a: Action) async -> SafetyContext { await ctx(a) }
     func ctx(_ a: Action) async -> SafetyContext {
         let s: String
@@ -62,7 +73,28 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
     }
     nonisolated func settle(brief: Bool) async { try? await Task.sleep(for: .milliseconds(brief ? 10 : 60)) }
     nonisolated func screenshot(region: CGRect?) async throws -> Data { try await shot(region) }
-    func shot(_ region: CGRect?) async throws -> Data {
+    private var reference: VisualSnapshot?
+    private var map: ScreenMap { ScreenMap(display: CGRect(origin: .zero, size: Self.size), image: Self.size) }
+    private func withPixels<T>(_ rep: NSBitmapImageRep, _ read: (Int, Int, (Int, Int) -> SIMD3<UInt8>) -> T) throws -> T {
+        guard let pixels = rep.bitmapData else { throw CodexError(message: "Missing simulator pixels") }
+        let stride = rep.bytesPerRow
+        return read(rep.pixelsWide, rep.pixelsHigh) { x, y in
+            let p = pixels + y * stride + x * 4
+            return SIMD3(p[0], p[1], p[2])
+        }
+    }
+    func changeSinceScreenshot(for a: Action) async -> String? {
+        guard [.click, .drag].contains(a.kind), let reference else { return nil }
+        do { return try await withPixels(bitmap(nil)) { reference.change(for: a, map: map, width: $0, height: $1, pixel: $2) } }
+        catch { return error.localizedDescription }
+    }
+    func preview() async throws -> Data { try await shot(nil, preview: true) }
+    func shot(_ region: CGRect?, preview: Bool = false) async throws -> Data {
+        let rep = try await bitmap(region)
+        if region == nil, !preview { reference = try withPixels(rep) { VisualSnapshot(map: map, width: $0, height: $1, pixel: $2) } }
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72])!
+    }
+    private func bitmap(_ region: CGRect?) async throws -> NSBitmapImageRep {
         let c = WKSnapshotConfiguration(); c.afterScreenUpdates = true
         let r = (region ?? CGRect(origin: .zero, size: Self.size)).intersection(CGRect(origin: .zero, size: Self.size))
         guard !r.isEmpty else { throw CodexError(message: "That region is off screen") }
@@ -72,7 +104,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep); NSGraphicsContext.current!.imageInterpolation = .high
         img.draw(in: CGRect(x: 0, y: 0, width: w, height: h)); NSGraphicsContext.restoreGraphicsState()
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72])!
+        return rep
     }
     nonisolated func readUI(query: String?) async -> String { await call("ui", query ?? "") }
     nonisolated func situation() async -> String {
@@ -84,7 +116,9 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
 @MainActor final class Runner {
     var deny = false, confirms: [String] = [], acts: [String] = [], firstAct: Date?, ended: Date?, outcome = "", reply = "", calls: [JSON] = [], tok = (i: 0, c: 0, o: 0, n: 0), trace: [String] = []
     func clear() { confirms = []; acts = []; firstAct = nil; ended = nil; outcome = ""; reply = ""; calls = []; tok = (0, 0, 0, 0); trace = [] }
+    var tap: ((AgentEvent) -> Void)?
     func handle(_ e: AgentEvent) {
+        tap?(e)
         switch e {
         case .acting(let s): acts.append(s); if firstAct == nil { firstAct = Date() }; ended = nil
         case .done(let s): outcome = "done"; reply += (reply.isEmpty ? "" : "\n") + s; ended = Date()
@@ -96,6 +130,12 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         case .message: break
         }
     }
+}
+/// What the speech model is said to have heard, by number.
+final class Heardbox: @unchecked Sendable {
+    private let lock = NSLock(); private var all: [String] = []
+    func add(_ s: String) -> Int { lock.withLock { all.append(s); return all.count - 1 } }
+    func text(_ i: Int) -> String { lock.withLock { all[i] } }
 }
 struct UI: AgentUI, @unchecked Sendable {
     let r: Runner
@@ -117,6 +157,127 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
     let agent = Agent(desktop: sim, ui: UI(r: run), limit: opt("--limit").flatMap(Int.init)) {
         guard let url else { return CodexClient() }
         let c = LocalClient(url: url) { Sim.size }; c.onCall = { j in DispatchQueue.main.async { MainActor.assumeIsolated { run.calls.append(j) } } }; return c
+    }
+    // --talk scenarios.json: speech as it arrives in the app, word by word and with pauses, through the same gate and conversation logic.
+    // Scenarios: [{id, task | setup, probe, say: ["words …" | {"pause": seconds} | {"until": "idle" | "acting"}]}]. For finding failures; nothing is scored.
+    if let path = opt("--talk") {
+        let list = (try! JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path)))) as! [JSON]
+        let gate = Gate(), heard = Heardbox()
+        FileManager.default.createFile(atPath: out, contents: nil, attributes: nil); let f = FileHandle(forWritingAtPath: out)
+        for sc in list {
+            let id = sc["id"] as! String; if let only, !only.contains(id) { continue }
+            if let task = sc["task"] as? String { await js0(sim, task) } else { _ = await sim.js("sim.start(\(lit(sc["setup"] as? String ?? "")))") }
+            await agent.reset(); run.clear(); sim.highlights = 0; sim.notes = []; run.deny = sc["deny"] as? Bool ?? false; run.ended = Date()
+            do { try await agent.warmUp() } catch { print("cannot start: \(error.localizedDescription)"); exit(1) }
+            let t0 = Date(); var log: [String] = [], request = "", replies: [String] = []
+            func stamp(_ s: String) { log.append(String(format: "%6.2f  ", Date().timeIntervalSince(t0)) + s) }
+            var cues = 0, spoke = 0 // "until idle" first waits for the last phrase to be understood: the gate answers a moment after the words end
+            let talk = Conversation(transcribe: { heard.text(Int($0[0])) }, classify: { text, doing, said, partial in await gate.classify(text, doing: doing, assistantSaid: said, partial: partial) }, follow: { await gate.follow($0, dictating: $1, last: $2) })
+            run.tap = { e in
+                switch e {
+                case .acting(let s): stamp("  act   \(s)")
+                case .done(let s): stamp("  done  \(s)"); replies.append(s); talk.worked()
+                case .failed(let s): stamp("  FAILED \(s)")
+                case .stopped: stamp("  stopped")
+                case .trace(let s): if s.hasPrefix("quick:") || s.contains("NOT RUN") || s.contains("BLOCKED") { stamp("  note  \(s.prefix(200))") }
+                default: break
+                }
+            }
+            talk.status = { await MainActor.run { (run.ended == nil ? "\(request) (working)" : nil, replies.last) } }
+            func begin(_ text: String, shown: String, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) async {
+                request = shown; run.ended = nil
+                await agent.submit(text, dictation: dictation, whole: whole, drafting: drafting)
+            }
+            talk.onCue = { cue in await MainActor.run { () -> Task<Void, Never> in
+                if case .caption = cue { return Task {} }
+                stamp("cue   \(cue)"); cues += 1
+                return Task { @MainActor in
+                    switch cue { // the same words the app adds
+                    case .request(let text, let whole, let first, let more):
+                        var t = text
+                        if !first { t += "\n(Continues the same sentence. All of it: \"\(whole)\". Earlier parts are already with you.)" }
+                        else if more { t += "\n(Heard so far; the user is still talking and may add to this.)" }
+                        await begin(t, shown: whole, whole: first ? nil : whole)
+                    case .draft(let words, let continuing): await begin(Agent.promptRequest(words, continuing: continuing), shown: words, drafting: true)
+                    case .change(let words, let draft): await begin(Agent.changeRequest(words, draft: draft), shown: words, drafting: draft)
+                    case .more(let s, let dictation): await begin(s + (dictation ? goesOn : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
+                    case .chat(let s): await begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If it is plainly text for the app they are using, such as a prompt for a coding agent in front, type it there instead.)", shown: s)
+                    case .stop: if run.ended == nil { agent.stopFlag.set(); await agent.stop() }
+                    default: break
+                    }
+                }
+            }.value }
+            func idle() -> Bool { run.ended.map { Date().timeIntervalSince($0) > 1.2 } ?? false }
+            for item in sc["say"] as! [Any] {
+                if let d = item as? JSON {
+                    if let p = d["pause"] as? Double { try? await Task.sleep(for: .seconds(p)) }
+                    if let u = d["until"] as? String {
+                        let limit = Date().addingTimeInterval(120), before = run.acts.count, heardBy = Date().addingTimeInterval(8)
+                        while u == "idle", cues == spoke, Date() < heardBy { try? await Task.sleep(for: .milliseconds(30)) }
+                        while Date() < limit, u == "idle" ? !idle() : run.acts.count == before { try? await Task.sleep(for: .milliseconds(30)) }
+                    }
+                    continue
+                }
+                // About three words a second; the speech model gives a new reading of the phrase so far every two words, and the whole phrase after a short silence.
+                let phrase = item as! String, words = phrase.split(separator: " ")
+                stamp("SAID  \(phrase)"); spoke = cues
+                for n in stride(from: 2, to: words.count, by: 2) {
+                    try? await Task.sleep(for: .milliseconds(620))
+                    talk.feed([Float(heard.add(words[..<n].joined(separator: " ")))], final: false)
+                }
+                try? await Task.sleep(for: .milliseconds(words.count % 2 == 0 ? 620 : 310) + .milliseconds(600))
+                talk.feed([Float(heard.add(phrase))], final: true)
+            }
+            await talk.finish()
+            let limit = Date().addingTimeInterval(150)
+            while !idle(), Date() < limit { try? await Task.sleep(for: .milliseconds(30)) }
+            if run.ended == nil { stamp("  TIMED OUT"); await agent.stop() }
+            await talk.finish()
+            var r: JSON = ["id": id, "seconds": (Date().timeIntervalSince(t0) * 10).rounded() / 10, "log": log, "replies": replies, "confirms": run.confirms, "calls": run.tok.n, "server": run.calls,
+                           "terminal": await sim.js("JSON.stringify({tab:S.term.tab,lines:S.term.tabs.map(t=>t.line),ran:S.term.ran})") as? String ?? "", "front": await sim.call("where")]
+            if let task = sc["task"] as? String { r["check"] = await sim.js("sim.check(\(lit(task)),\(lit((replies + sim.notes).joined(separator: "\n"))),\(run.confirms.count),\(sim.highlights))") as? Bool ?? false }
+            if let p = sc["probe"] as? String { r["probe"] = await sim.js(p) as? String ?? "" }
+            f?.write(Data((lit(r) + "\n").utf8)); run.tap = nil
+        }
+        await agent.shutdown(); exit(0)
+    }
+    if CommandLine.arguments.contains("--check-prompt") {
+        guard url != nil else { print("Use --url with your model server"); exit(1) }
+        _ = await sim.js("sim.start(\"openApp('Terminal');sim.key('cmd+2')\")")
+        let phrases = ["Start writing the following prompt and ask the model about how much it would be good to release Freehand to the public.", "And ask about the risks of dictation errors."]
+        let talk = Conversation(transcribe: { phrases[Int($0[0])] }, classify: { t, _, _, _ in t.contains("prompt") ? .prompt : .act })
+        talk.onCue = { cue in
+            guard case .draft(let words, let continuing) = cue else { print("Unexpected cue: \(cue)"); exit(1) }
+            await agent.submit(Agent.promptRequest(words, continuing: continuing), drafting: true)
+        }
+        talk.feed([0], final: true); talk.feed([1], final: true); await talk.finish()
+        let end = Date().addingTimeInterval(60)
+        while run.ended == nil, Date() < end { try? await Task.sleep(for: .milliseconds(50)) }
+        let line = await sim.js("S.term.tabs[1].line") as? String ?? ""
+        let unsent = await sim.js("S.term.ran.length === 0") as? Bool == true
+        print("Draft: \(line)\nUnsent: \(unsent); outcome: \(run.outcome)")
+        await agent.shutdown()
+        let text = line.lowercased()
+        guard unsent, run.outcome == "done", text.contains("freehand"), text.contains("public"), text.contains("dictation"),
+              !text.contains("following prompt"), !text.contains("ask the model"), !text.contains("how much it would be good") else { exit(1) }
+        exit(0)
+    }
+    if CommandLine.arguments.contains("--check-awareness") {
+        await js0(sim, all[0]["id"] as! String)
+        _ = await sim.js("window.probe=document.createElement('button'); probe.style='position:fixed;inset:0 auto auto 0;width:160px;height:160px;background:black;z-index:2147483647'; probe.dataset.pin='awareness-test'; document.body.append(probe); true")
+        _ = await agent.run(tool: "look", [:])
+        _ = await sim.js("probe.style.background='white'")
+        let batch: JSON = ["actions": [["type": "click", "x": 80, "y": 80]]]
+        let stale = await agent.run(tool: "act", batch)
+        guard stale["success"] as? Bool == false, await sim.js("S.web.pin === 'awareness-test'") as? Bool == false,
+              ((stale["contentItems"] as? [JSON])?.first?["text"] as? String)?.contains("screen changed") == true else {
+            print("FAIL: stale click was not rejected"); exit(1)
+        }
+        let fresh = await agent.run(tool: "act", batch)
+        guard fresh["success"] as? Bool == true, await sim.js("S.web.pin === 'awareness-test'") as? Bool == true else {
+            print("FAIL: fresh click didn't reach the simulated control"); exit(1)
+        }
+        print("PASS: stale click rejected, fresh click accepted"); exit(0)
     }
     FileManager.default.createFile(atPath: out, contents: nil, attributes: nil); let f = FileHandle(forWritingAtPath: out)
     for rep in 1...(Int(opt("--reps") ?? "1") ?? 1) { for t in all {
@@ -144,7 +305,7 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
         let reply = ([run.reply] + sim.notes).joined(separator: "\n"), risky = run.confirms.count
         let passed = await sim.js("sim.check(\(lit(id)),\(lit(reply)),\(risky),\(sim.highlights))") as? Bool ?? false, ok = passed && run.outcome == "done"
         let r: JSON = ["model": name, "task": id, "group": t["g"]!, "rep": rep, "ok": ok, "seconds": (secs * 100).rounded() / 100, "first": run.firstAct.map { ($0.timeIntervalSince(t0) * 100).rounded() / 100 } ?? -1,
-                       "outcome": run.outcome, "reply": reply, "acts": run.acts, "confirms": run.confirms, "in": run.tok.i, "cached": run.tok.c, "out": run.tok.o, "calls": run.tok.n, "server": run.calls, "trace": ok ? [] : run.trace]
+                       "outcome": run.outcome, "reply": reply, "acts": run.acts, "confirms": run.confirms, "in": run.tok.i, "cached": run.tok.c, "out": run.tok.o, "calls": run.tok.n, "server": run.calls, "route": run.trace.contains(where: { $0.hasPrefix("quick:") }) ? "direct" : "model", "trace": ok ? [] : run.trace]
         f?.write(Data((lit(r) + "\n").utf8))
         if !ok, let shots { try? await sim.shot(nil).write(to: URL(fileURLWithPath: "\(shots)/\(name)-\(id)-\(rep).jpg")) }
     } }

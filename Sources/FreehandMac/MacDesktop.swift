@@ -2,6 +2,24 @@ import AppKit
 import Carbon.HIToolbox
 import FreehandCore
 
+/// AX identity, not titles or field contents. Two windows can have the same title.
+struct DesktopFocus {
+    let pid: pid_t?, window: AXNode?, field: AXNode?
+
+    func change(to current: DesktopFocus, for kind: Action.Kind) -> String? {
+        func same(_ a: AXNode?, _ b: AXNode?) -> Bool {
+            guard let a, let b else { return a == nil && b == nil }
+            return CFEqual(a.ref, b.ref)
+        }
+        if pid != current.pid { return "the front application changed" }
+        if !same(window, current.window) { return "the focused window changed" }
+        if [.key, .type].contains(kind), !same(field, current.field) { return "keyboard focus changed" }
+        return nil
+    }
+    /// The focus to expect once the screen is quiet after an action aimed at one app.
+    func settled(into now: DesktopFocus, aimedAt aimed: pid_t?) -> DesktopFocus { now.pid == aimed ? now : self }
+}
+
 public final class MacDesktop: Desktop, @unchecked Sendable {
     public let screen = Screen()
     private let tuios = Tuios()
@@ -18,8 +36,33 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
     public init() {}
 
     public func settle(brief: Bool) async {
-        await (brief ? screen.settle(quiet: 0.09, limit: 0.5) : screen.settle())    }
-    public func screenshot(region: CGRect?) async throws -> Data { try await screen.jpeg(region: region) }
+        await (brief ? screen.settle(quiet: 0.09, limit: 0.5) : screen.settle())
+        // An app moves focus a moment after the click, so what was read straight after it may be the old field or window.
+        // Take the new focus only inside the app the action was aimed at; anything else that came to the front is still a change.
+        guard lock.withLock({ expectedPid != nil }) else { return }
+        let now = focus()
+        lock.withLock {
+            if let aimed = expectedPid, let seen = observedFocus { observedFocus = seen.settled(into: now, aimedAt: aimed) }
+            expectedPid = nil
+        }
+    }
+    public func preview() async throws -> Data { try await screen.jpeg(region: nil, preview: true) }
+    private var observedFocus: DesktopFocus?
+    private var expectedPid: pid_t?? // set by an action that may move focus: the app it was aimed at
+    private func focus() -> DesktopFocus {
+        let pid = front?.processIdentifier, app = pid.map(AXNode.app)
+        return DesktopFocus(pid: pid, window: app?.node(kAXFocusedWindowAttribute), field: app?.node(kAXFocusedUIElementAttribute))
+    }
+    public func screenshot(region: CGRect?) async throws -> Data {
+        let before = region == nil ? focus() : nil
+        let data = try await screen.jpeg(region: region)
+        if let before { lock.withLock { observedFocus = before } }
+        return data
+    }
+    public func changeSinceScreenshot(for a: Action) async -> String? {
+        if let seen = lock.withLock({ observedFocus }), let reason = seen.change(to: focus(), for: a.kind) { return reason }
+        return screen.change(for: a, map: screen.map)
+    }
 
     private var front: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
     private func element(_ id: String?) -> AXNode? { id.flatMap { i in lock.withLock { elements[i] } } }
@@ -217,14 +260,18 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
     public func perform(_ a: Action, stop: StopFlag) async throws -> String {
         let dismisses = a.kind == .click || (a.kind == .key && ["return", "escape", "space"].contains(KeyMap.parse(a.keys ?? "")?.name ?? ""))
         let menuWasOpen = dismisses && Screen.menuIsOpen()
+        let under: pid_t? = [.click, .drag].contains(a.kind) ? AXNode.at(screen.map.toScreen(a.toX ?? a.x!, a.toY ?? a.y!))?.pid : nil
         let result = try await run(a, stop: stop)
+        if a.canChangeFocus {
+            let current = focus()
+            lock.withLock { observedFocus = current; expectedPid = .some(under ?? current.pid) }
+        }
         if menuWasOpen { await Screen.waitForMenuToClose() }
         return result
     }
 
-    private func run(_ a: Action, stop: StopFlag) async throws -> String {
-        let m = screen.map
-        func at() -> CGPoint { m.toScreen(a.x!, a.y!) }
+    public func previewAction(_ a: Action, stop: StopFlag) async throws {
+        func at() -> CGPoint { screen.map.toScreen(a.x!, a.y!) }
         let focused = { [self] in front.flatMap { AXNode.app($0.processIdentifier).node(kAXFocusedUIElementAttribute) } }
         switch a.kind { // every action is visible, including those that need no mouse
         case .click: try show(at(), "", click: true, stop)
@@ -239,6 +286,12 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         case .setValue: try show(element(a.element), "Typing", stop)
         default: if let b = a.badge { badge(b, "") }
         }
+    }
+
+    private func run(_ a: Action, stop: StopFlag) async throws -> String {
+        let m = screen.map
+        func at() -> CGPoint { m.toScreen(a.x!, a.y!) }
+        if stop.isSet { throw Stopped() }
         switch a.kind {
         case .click: try Input.click(at(), button: a.button, count: a.count ?? 1, flags: KeyMap.flags(a.modifiers), stop: stop)
         case .move: try Input.glide(to: at(), stop: stop)
