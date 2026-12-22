@@ -32,7 +32,14 @@ public enum KeyMap {
         names.reduce(into: CGEventFlags()) { if let m = mods[$1.lowercased()] { $0.insert(m) } }
     }
 
+    /// "cmd+shift+t", and also the other ways models write it: "command t", "Cmd-Shift-T", "⌘T".
     public static func parse(_ s: String) -> KeyChord? {
+        if let k = strict(s) { return k }
+        var t = s.lowercased()
+        for (a, b) in ["⌘": "cmd+", "⇧": "shift+", "⌥": "opt+", "⌃": "ctrl+"] { t = t.replacingOccurrences(of: a, with: b) }
+        return strict(t.split(whereSeparator: { " +-_".contains($0) }).joined(separator: "+"))
+    }
+    static func strict(_ s: String) -> KeyChord? {
         var parts = s.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
         guard var key = parts.popLast(), !key.isEmpty else { return nil }
         key = aliases[key] ?? key

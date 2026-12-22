@@ -7,7 +7,7 @@ public struct Action: Equatable, Sendable {
         case openApp = "open_app", openURL = "open_url", openPath = "open_path"
         case menu, press, setValue = "set_value", window, media, setVolume = "set_volume"
         case clipboardSet = "clipboard_set", clipboardGet = "clipboard_get"
-        case applescript, highlight, say, wait, session
+        case applescript, highlight, say, wait, session, clear
     }
     public var kind: Kind
     public var x: Double?, y: Double?, toX: Double?, toY: Double?
@@ -49,6 +49,7 @@ public struct Action: Equatable, Sendable {
         a.path = d["path"] as? [String] ?? []
         a.risk = (d["risk"] as? String).flatMap { ["", "none"].contains($0.lowercased()) ? nil : $0 }
 
+        if kind == .clear { a.risk = nil } // emptying an input the user asked to clear is not something to ask about again
         func need(_ ok: Bool, _ what: String) throws {
             if !ok { throw ParseError(description: "\(t) needs \(what)") }
         }
@@ -64,7 +65,7 @@ public struct Action: Equatable, Sendable {
         case .setVolume: try need(a.value != nil, "value")
         case .highlight: try need(a.x != nil && a.y != nil, "x and y")
         case .session: try need(a.element != nil, "element, the name of the session")
-        case .clipboardGet, .wait: break
+        case .clipboardGet, .wait, .clear: break
         }
         return a
     }
@@ -76,6 +77,7 @@ public struct Action: Equatable, Sendable {
         case .type: return "type \(text!.count) characters"
         case .setValue: return "fill \(element!)"
         case .key: return "press \(keys!)"
+        case .clear: return "clear what is typed"
         case .openApp, .openURL, .openPath: return "open \(text!)"
         case .menu: return path.joined(separator: " > ")
         case .press: return "press \(element!)"
@@ -97,6 +99,7 @@ public struct Action: Equatable, Sendable {
         case .media: return ["playpause": "Play or pause", "next": "Next track", "previous": "Previous track", "mute": "Mute on or off"][op!]
         case .setVolume: return "Volume \(Int(max(0, min(100, value!))))%"
         case .clipboardSet: return "Copied to the clipboard"
+        case .clear: return "Clearing what is typed"
         case .clipboardGet: return "Reading the clipboard"
         case .applescript: return "Running the script you allowed"
         case .session: return element!
@@ -134,6 +137,7 @@ public enum Tools {
             Run 1-20 actions in order, then get a fresh screenshot. Put every step you can already predict in one call.
             click{x,y,button?,count?,modifiers?} move{x,y} drag{x,y,to_x,to_y: moves or resizes things; never for selecting text you can read, which you type or clipboard_set} scroll{x,y,dx?,dy?: pixels, positive dy scrolls down}
             type{text} into the focused field; key{keys: "cmd+shift+t", "return", "down"}
+            clear{} empties everything typed in the focused input, in any app, terminal or agent chat
             open_app{text: app name} open_url{text} open_path{text: file or folder}
             menu{path: ["File","New Window"]} uses the front app's menu bar directly
             press{element} and set_value{element,text} use ids from read_ui
@@ -157,7 +161,7 @@ public enum Tools {
     - Batch aggressively: one act call should hold every step whose outcome you can predict.
     - Prefer, in order: open_app / open_url / menu / keyboard shortcuts, then press or set_value from read_ui, then clicking pixels.
     - To copy something you can see, do not try to select it with the mouse: put its exact text on the clipboard with clipboard_set while it is still on screen, then go where it belongs and paste with cmd+v. Copying and pasting is one job, not finished until the text is in the other place. For a web address, bring the browser the user named to the front, press cmd+l, paste and press return; if they named no browser, use open_url.
-    - To clear what is typed in a terminal, or in a chat with an AI running in one, press ctrl+c once. cmd+a and delete do nothing there. Once only, and only when there is typed text to clear: a second press can quit what is running.
+    - To clear what is typed, in a field, a terminal or a chat with an AI agent, use clear. With a terminal or an agent chat in front, "clear the chat", "clear the prompt" and "clear the input" all mean that: emptying what is typed there, not wiping the screen or the history. Do not use cmd+a, cmd+k, delete or other keys for it. Once only, and only when there is typed text to clear: in a terminal a second one can quit what is running.
     - Every act returns what each action hit and a new screenshot. Check both against what you intended; if something missed, retry it or try another way.
     - Never claim success you cannot see. If the screen gives no confirmation, say so.
     - Requests are transcribed speech, so allow for mishearings. "this", "here" and "that" usually mean what is under the cursor or in front.
@@ -168,6 +172,7 @@ public enum Tools {
     - Requests arrive while the user is still talking. Start on the clear part at once; later words are added as you work. Apply corrections immediately, never redo finished steps, and ignore words clearly meant for someone else.
     - Dictated text is typed word for word, and often arrives in several pieces. Add each piece after the last one. Press Return to send or run something only if the user asked for that.
     - When the user asks for a prompt or a message ("send the following prompt …", "insert a prompt that …", "tell it to …", "ask it whether …"), type only the prompt itself, worded for whoever will read it. What was said to you to ask for it ("I want you to insert the following prompt", "basically", "tell the session that") is never part of it. Keep everything the user wants said and add nothing.
+    - The user often describes something first and says only at the end what to do with it ("send that to the model", "tell the session about that"). While they are only describing, do nothing on the Mac and send nothing. When the instruction comes, "that" is everything they described since their last request: write it as one prompt that keeps their meaning and adds no requests of your own, and press Return only if they said to send it.
     - You have no voice. Everything you write appears as text on screen. Use a say action only when the user needs to know something before you finish.
     - When a task is finished, reply in at most six words. If the user asked for information, answer in up to four short lines of plain text.
     - Use as few steps as possible: do not look or read_ui again when the last screenshot already shows what you need.

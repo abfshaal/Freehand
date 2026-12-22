@@ -26,6 +26,8 @@ final class FakeDesktop: Desktop, @unchecked Sendable {
     func scene() async -> Scene? { sceneInfo }
     func readUI(query: String?) async -> String { controls }
     func situation() async -> String { "" }
+    var at = Place()
+    func place() async -> Place { at }
 }
 final class FakeUI: AgentUI, @unchecked Sendable {
     var answer: Bool? = false; var asked: [String] = []
@@ -343,6 +345,19 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(try Action.parse(["type": "key", "keys": "["]).keys, "[")
         XCTAssertEqual(try Action.parse(["type": "key", "keys": "1"]).keys, "1")
     }
+    func testCopiedTextIsCorrectedAgainstTheScreen() {
+        let screen = "The server is at https://build-214c.labnet2c.example.com:8443/ and the old one was (https://build-999a.labnet2c.example.com:8443/)."
+        XCTAssertEqual(Exact.match("https://build-214c.labnett2c.example.com:8443/", in: screen), "https://build-214c.labnet2c.example.com:8443/", "one letter too many")
+        XCTAssertNil(Exact.match("https://build-214c.labnet2c.example.com:8443/", in: screen), "already exact")
+        XCTAssertNil(Exact.match("https://example.com/somewhere/else", in: screen), "nothing like it on screen")
+        XCTAssertNil(Exact.match("the server is at", in: screen), "sentences are left alone")
+        XCTAssertNil(Exact.match("https://build-2x4c.labnet2c.example.com:8443/", in: "a https://build-214c.labnet2c.example.com:8443/ b https://build-224c.labnet2c.example.com:8443/"), "two equally near: no guess")
+    }
+    func testAShortcutMayBeWrittenWithSpaces() {
+        for s in ["command t", "Cmd-T", "⌘T"] { XCTAssertEqual(KeyMap.parse(s), KeyMap.parse("cmd+t"), s) }
+        XCTAssertEqual(KeyMap.parse("cmd+-")?.name, "-"); XCTAssertNil(KeyMap.parse("nonsense here"))
+        XCTAssertEqual(KeyMap.parse("space")?.name, "space")
+    }
     func testAZoomStaysOnScreenAndSaysWhereItIs() {
         let s = CGSize(width: 2560, height: 1440)
         // the whole screen, asked for from its middle: a plain screenshot, not the bottom right quarter
@@ -424,6 +439,30 @@ final class CoreTests: XCTestCase {
         if case .block = t.assess(k, ctx) { XCTFail("a rewrite may empty the input") }
         k.keys = "return"
         if case .block = t.assess(k, ctx) { XCTFail("sending is for the usual check to ask about, not refused outright") }
+    }
+    func testADraftMayClickATextInputToFocusItAndNothingElse() {
+        var click = Action(.click); click.x = 500; click.y = 900
+        var t = TaskCoordinator(); t.begin(drafting: true)
+        if case .block = t.assess(click, SafetyContext(appName: "Google Chrome", targetRole: "AXTextField")) { XCTFail("the input the draft goes into may be clicked") }
+        if case .block = t.assess(click, SafetyContext(appName: "Google Chrome", targetLabel: "Send", targetRole: "AXButton")) {} else { XCTFail("a draft clicks nothing but a text input") }
+        t.begin(drafting: true, appending: true)
+        if case .block = t.assess(Action(.clear), SafetyContext(appName: "Terminal")) {} else { XCTFail("adding to a draft never empties it") }
+        t.begin(drafting: true, rewriting: true)
+        if case .block = t.assess(Action(.clear), SafetyContext(appName: "Terminal")) { XCTFail("a rewrite may empty the input") }
+    }
+    func testADescriptionIsKeptForTheRequestThatFollows() async {
+        var cues: [Cue] = []
+        let c = Conversation(transcribe: { _ in "" }, classify: { t, _, _, _ in t.contains("Send") ? .act : .note })
+        c.onCue = { if case .caption = $0 { return }; cues.append($0) }
+        let t = Date()
+        await c.take("The login page is broken.", final: true, now: t)
+        await c.take("Nothing happens on submit.", final: true, now: t.addingTimeInterval(3))
+        await c.take("Send that to the model.", final: true, now: t.addingTimeInterval(6))
+        await c.take("Send it again.", final: true, now: t.addingTimeInterval(9))
+        guard cues.count == 4, case .request(let text, let whole, _, _) = cues[2] else { return XCTFail("\(cues)") }
+        XCTAssertEqual(Array(cues.prefix(2)), [.noted("The login page is broken."), .noted("Nothing happens on submit.")], "nothing is done with a description")
+        XCTAssertEqual(whole, "Send that to the model."); XCTAssertTrue(text.contains("The login page is broken. Nothing happens on submit."))
+        XCTAssertEqual(cues[3], .request("Send it again.", whole: "Send it again.", first: true, more: false), "the notes go with one request only")
     }
     func testPromptIdeasAreNotDesktopCommandsAndExpire() async {
         var cues: [Cue] = []
@@ -523,10 +562,14 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(p.limit(for: CGSize(width: 1440, height: 931)), 8); XCTAssertEqual(p.limit(for: CGSize(width: 2560, height: 1440)), 5); XCTAssertEqual(p.limit(for: CGSize(width: 2560, height: 1655)), 4)
     }
     func testHoloCallsAreGroupedInOrder() {
-        let g = LocalClient.grouped([("1", "click", ["x": 1, "y": 2]), ("2", "type", ["text": "a"]), ("3", "read_ui", [:]), ("4", "key", ["keys": "return"]), ("5", "answer", ["content": "ok"])])
+        let g = LocalClient.grouped([("1", "click", ["x": 1, "y": 2]), ("2", "type", ["text": "a"]), ("3", "read_ui", [:]), ("4", "press_key", ["keys": "return"]), ("5", "answer", ["content": "ok"])])
         XCTAssertEqual(g.map(\.tool), ["act", "read_ui", "act", "answer"]); XCTAssertEqual(g[0].ids, ["1", "2"])
         XCTAssertNoThrow(try (g[0].args["actions"] as! [[String: Any]]).map(Action.parse))
-        for t in LocalClient.flatTools() { XCTAssertNotNil(Action.Kind(rawValue: (t["function"] as! [String: Any])["name"] as! String)) }
+        for t in LocalClient.flatTools() { let n = (t["function"] as! [String: Any])["name"] as! String; XCTAssertNotNil(Action.Kind(rawValue: LocalClient.flatNames[n] ?? n)) }
+        // The names a local model sees are mapped back to the action they stand for.
+        let c = LocalClient.grouped([("1", "clear_typed", [:]), ("2", "press_control", ["element": "e3"]), ("3", "press_key", ["keys": "cmd+v"])])
+        XCTAssertEqual((c[0].args["actions"] as! [[String: Any]]).compactMap { try? Action.parse($0).kind }, [.clear, .press, .key])
+        XCTAssertNil(try Action.parse(["type": "clear", "risk": "true"]).risk) // clearing what is typed never asks first
     }
     func converse(_ b: FakeBackend, _ said: [String], reset: Bool = false) async -> FakeDesktop {
         let d = FakeDesktop(), a = Agent(desktop: d, ui: FakeUI(), limit: 100) { b }
@@ -595,5 +638,17 @@ final class CoreTests: XCTestCase {
         let args = (try? JSONSerialization.jsonObject(with: Data((f?["arguments"] as? String ?? "").utf8))) as? [String: Any]
         XCTAssertEqual(args?["note"] as? String, "a } b"); XCTAssertEqual(args?["x"] as? Int, 5)
         XCTAssertNil(LocalClient.leaked("All done."))
+    }
+
+    func testAStepThatChangedNothingIsToldFromOneThatDid() {
+        let m = ScreenMap.fit(display: CGRect(x: 0, y: 0, width: 600, height: 300), maxWidth: 600)
+        func view(_ box: Bool, clock: Bool = false) -> VisualSnapshot {
+            VisualSnapshot(map: m, width: 600, height: 300) { x, y in
+                if clock, y < 20, x > 500 { return SIMD3(255, 255, 255) }
+                return box && (200..<260).contains(x) && (100..<160).contains(y) ? SIMD3(0, 0, 255) : .zero
+            }
+        }
+        XCTAssertEqual(view(false).difference(from: view(false, clock: true)), 0) // the menu bar clock is not a change
+        XCTAssertGreaterThan(view(false).difference(from: view(true)) ?? 0, 8)
     }
 }

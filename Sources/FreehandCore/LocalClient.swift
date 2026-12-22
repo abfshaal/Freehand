@@ -24,8 +24,8 @@ public struct LocalProfile: Sendable {
             - If a step changed nothing, do not repeat it: do something different.
             - Copy text such as numbers and codes exactly as the screen shows them, character by character. Never write one from memory.
             - To copy something you can read on screen, call clipboard_set with its exact text. Do it first, while it is still in front of you: once you open another app you cannot see it any more. Never drag over text to select it and never press cmd+c for it; in a terminal both fail.
-            - "Copy this and paste it there" is one job, finished only when the text is in the other place: clipboard_set, go there, click the field, key cmd+v. To open a copied web address: clipboard_set, open the browser, key cmd+l (cmd+t first if a new tab was asked for), key cmd+v, key return, all in one reply. Opening the app is never the end of it.
-            - "Paste" with nothing new to copy means key cmd+v: what was copied earlier is still on the clipboard. Never type an address or a code that you cannot see on screen or in these notes.
+            - "Copy this and paste it there" is one job, finished only when the text is in the other place: clipboard_set, go there, click the field, press_key cmd+v. To open a copied web address: clipboard_set, open the browser, press_key cmd+l (cmd+t first if a new tab was asked for), press_key cmd+v, press_key return, all in one reply. Opening the app is never the end of it.
+            - "Paste" with nothing new to copy means press_key cmd+v: what was copied earlier is still on the clipboard. Never type an address or a code that you cannot see on screen or in these notes.
             """
         }
         if let c = env["FREEHAND_LOCAL_COORDS"] { p.pixels = c == "pixels" }
@@ -52,6 +52,9 @@ public final class LocalClient: Backend, @unchecked Sendable {
     private var history: [JSON] = [], tools: [JSON] = [], threadID = "", steers: [String] = [], loop: Task<Void, Never>?
     private var primer: (image: String, task: Task<Void, Never>)?
     public let primes = true
+    private var window = 32_768 // tokens the server takes in one request; it says so in its model list
+    /// Room for the reply and for the text one more request can add is left free.
+    public var contextLimit: Int? { window - 2048 - 4000 }
 
     public init(url: URL, profile: LocalProfile? = nil, imageSize: @escaping @Sendable () -> CGSize) {
         self.url = url; size = imageSize; if let profile { self.profile = profile }
@@ -59,7 +62,9 @@ public final class LocalClient: Backend, @unchecked Sendable {
     public func start(cwd: URL) async throws {
         var r = URLRequest(url: url.appendingPathComponent("models"), timeoutInterval: 5); r.httpMethod = "GET"
         guard let (d, x) = try? await URLSession.shared.data(for: r), (x as? HTTPURLResponse)?.statusCode == 200 else { throw CodexError(message: "The local model is not reachable at \(url.absoluteString)") }
-        model = (((try? JSONSerialization.jsonObject(with: d)) as? JSON)?["data"] as? [JSON])?.first?["id"] as? String ?? "local"
+        let card = (((try? JSONSerialization.jsonObject(with: d)) as? JSON)?["data"] as? [JSON])?.first
+        model = card?["id"] as? String ?? "local"
+        if let n = (card?["max_model_len"] as? NSNumber)?.intValue, n >= 16_384 { window = n }
         profile = .named(model)
     }
     public func terminate() { lock.withLock { loop?.cancel(); loop = nil } }
@@ -111,8 +116,8 @@ public final class LocalClient: Backend, @unchecked Sendable {
 
     /// One simple tool per action; the nested batch format Terra uses makes small models write invalid JSON.
     static func flatTools(pixels: Bool = false, sessions: Bool = false) -> [JSON] {
-        func t(_ name: String, _ desc: String, _ req: [String: String], _ opt: [String: String] = [:]) -> JSON {
-            var props: JSON = ["risk": ["type": "string", "description": "Only if this sends, posts, buys, deletes or changes an account: say which"]]
+        func t(_ name: String, _ desc: String, _ req: [String: String], _ opt: [String: String] = [:], risk: Bool = true) -> JSON {
+            var props: JSON = !risk ? [:] : ["risk": ["type": "string", "description": "Only if this sends, posts, buys, deletes or changes an account: say which"]]
             for (k, v) in req.merging(opt, uniquingKeysWith: { a, _ in a }) {
                 props[k] = v == "coord" ? (pixels ? ["type": "integer", "minimum": 0] : ["type": "integer", "minimum": 0, "maximum": 1000]) as JSON : v == "list" ? ["type": "array", "items": ["type": "string"]] as JSON : ["type": v] as JSON
             }
@@ -123,14 +128,19 @@ public final class LocalClient: Backend, @unchecked Sendable {
             t("click", "Click at a point", xy, ["button": "string", "count": "integer"]),
             t("drag", "Drag from one point to another, to move or resize something. Not for selecting text: text you can read on screen is typed where it should go, not copied", xy.merging(["to_x": "coord", "to_y": "coord"]) { a, _ in a }),
             t("scroll", "Scroll at a point. Positive dy scrolls down, in pixels", xy.merging(["dy": "integer"]) { a, _ in a }),
-            t("type", "Type text into the focused field", ["text": "string"]),
-            t("key", "Press a key or shortcut, such as return, down or cmd+t. After typing, do not press return unless the user asked to send, run or search", ["keys": "string"]),
+            t("type", "Type these characters into the focused field, exactly as given. Only for text: a key or shortcut such as return or cmd+t goes through press_key", ["text": "string"]),
+            t("clear_typed", "Empty everything typed in the focused input, in any app, terminal or agent chat. The way to clear, delete or scratch what is typed, and what \"clear the chat\" or \"clear the prompt\" means in a terminal", [:], risk: false),
+            t("press_key", "Press a keyboard key or shortcut, such as return, escape, down or cmd+t. After typing, do not press return unless the user asked to send, run or search", ["keys": "string"]),
             t("open_app", "Open or switch to an app by name", ["text": "string"]),
             t("open_url", "Open a web address", ["text": "string"]),
-            t("clipboard_set", "Copy: put this text on the clipboard, exactly as you read it on screen. Paste it later with key cmd+v", ["text": "string"]),
+            t("clipboard_set", "Copy: put this text on the clipboard, exactly as you read it on screen. Paste it later with press_key cmd+v", ["text": "string"]),
             t("menu", "Choose a menu bar item in the front app, such as [\"File\", \"New Window\"]", ["path": "list"]),
-            t("press", "Press a control by its id from read_ui", ["element": "string"]),
+            t("press_control", "Press a button or other control in the window, by the id read_ui listed for it. Only after read_ui", ["element": "string"]),
             t("set_value", "Fill a field by its id from read_ui", ["element": "string", "text": "string"]),
+            t("open_path", "Open a file or folder of the user, such as ~/Downloads", ["text": "string"]),
+            t("media", "Control what is playing, whichever app is in front: playpause, next, previous, or mute to turn the sound off or on", ["op": "string"]),
+            t("set_volume", "Set the sound volume, 0 to 100", ["value": "number"]),
+            t("clipboard_get", "Read what is on the clipboard", [:], risk: false),
             t("window", "Arrange the front window: left, right, maximize, center, minimize, close or fullscreen", ["op": "string"]),
             t("highlight", "Point something out to the user on screen", xy, ["text": "string"]),
             t("say", "Tell the user something while you keep working", ["text": "string"]),
@@ -155,13 +165,16 @@ public final class LocalClient: Backend, @unchecked Sendable {
         guard let l = out.split(separator: "\n").last(where: { $0.contains("DECLINED") || $0.contains("BLOCKED") || $0.contains("FAILED") }) else { return nil }
         return "I could not finish: " + l.replacing(#/^\d+\. (\w+ )?(FAILED: )?/#, with: "").replacing(#/ (Remaining actions skipped|Stop and report)\.?/#, with: "")
     }
+    /// The names local models see say what a tool is for: with "press" and "key" they reached for press when they meant a key.
+    static let flatNames = ["press_key": "key", "press_control": "press", "clear_typed": "clear"]
     static let numbers: Set<String> = ["x", "y", "to_x", "to_y", "dx", "dy", "width", "height", "value", "count"]
     /// Runs of plain actions become one batch for the agent; look and read_ui stay separate.
     static func grouped(_ calls: [(id: String, name: String, args: JSON)]) -> [(ids: [String], tool: String, args: JSON)] {
         var out: [(ids: [String], tool: String, args: JSON)] = []
         for c in calls {
-            guard Action.Kind(rawValue: c.name) != nil else { out.append(([c.id], c.name, c.args)); continue }
-            var a = c.args; a["type"] = c.name
+            let name = flatNames[c.name] ?? c.name
+            guard Action.Kind(rawValue: name) != nil else { out.append(([c.id], c.name, c.args)); continue }
+            var a = c.args; a["type"] = name
             if let l = out.last, l.tool == "act", l.ids.count < 20 {
                 out[out.count - 1] = (l.ids + [c.id], "act", ["actions": (l.args["actions"] as! [JSON]) + [a]])
             } else { out.append(([c.id], "act", ["actions": [a]])) }
@@ -204,6 +217,11 @@ public final class LocalClient: Backend, @unchecked Sendable {
         let s = size()
         return t.replacing(#/ at (\d+),(\d+)/#) { m in " at \(Int((Double(m.1)! / s.width * 1000).rounded())),\(Int((Double(m.2)! / s.height * 1000).rounded()))" }
             .replacing(#/Screenshot is \d+x\d+\. /#, with: "")
+    }
+    /// What the conversation weighs with as many screenshots as it may hold, so that the count does not swing with how many happen to be in it now.
+    static func weight(_ use: JSON, _ messages: [JSON], limit: Int, size: CGSize) -> Int {
+        let pictures = messages.filter { ($0["content"] as? [JSON])?.contains { $0["type"] as? String == "image_url" } == true }.count
+        return ((use["prompt_tokens"] as? NSNumber)?.intValue ?? 0) + max(0, limit - pictures) * Int(size.width * size.height / 1024)
     }
     /// Screenshots are dropped oldest first and several at a time, so that the start of the conversation stays the same between calls.
     static func trimmed(_ h: [JSON], keep: Int = 2, limit: Int = 3) -> [JSON] {
@@ -254,10 +272,12 @@ public final class LocalClient: Backend, @unchecked Sendable {
     private func run(_ turn: String) async {
         do {
             var lastCall = "", repeats = 0, idle = 0, emptied = 0, problem: String?
-            var steps = 0, checked = false, before: String?, stuck = 0, finished = false, typedAny = false, filled: Set<String> = []
+            var dead: String? // the step that has just changed nothing: running it again would change nothing again
+            var steps = 0, checked = false, before: String?, stuck = 0, finished = false, typedAny = false, filled: Set<String> = [], used: [String: Int] = [:], told = 0
             if profile.help.notice || profile.help.controls > 0 { before = lock.withLock { Self.image(history.last) } }
             if profile.help.controls > 0 { let c = await controlList(turn); lock.withLock { if let l = history.popLast() { history.append(Self.adding(c, to: l)) } } }
-            for _ in 0..<40 {
+            var rounds = 0, waits = 0 // waiting for something to finish is not a step towards the limit
+            while rounds < 40, waits < 60 {
                 let (msgs, t, id) = lock.withLock { () -> ([JSON], [JSON], String) in
                     for s in steers { history.append(["role": "user", "content": joined(s, typed: typedAny) ?? "The user just said, while you were working: \(s)"]) }
                     steers = []; let h = Self.trimmed(history, keep: profile.keep, limit: profile.limit(for: size()))
@@ -274,7 +294,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
                 guard (x as? HTTPURLResponse)?.statusCode == 200, let j = try JSONSerialization.jsonObject(with: d) as? JSON,
                       let m = (j["choices"] as? [JSON])?.first?["message"] as? JSON else { throw CodexError(message: "Local model: \(String(decoding: d.prefix(300), as: UTF8.self))") }
                 let use = j["usage"] as? JSON ?? [:], cached = (use["prompt_tokens_details"] as? JSON)?["cached_tokens"] ?? 0
-                onNotification?("thread/tokenUsage/updated", ["threadId": id, "tokenUsage": ["last": ["inputTokens": use["prompt_tokens"] ?? 0, "cachedInputTokens": cached, "outputTokens": use["completion_tokens"] ?? 0] as JSON] as JSON])
+                onNotification?("thread/tokenUsage/updated", ["threadId": id, "tokenUsage": ["last": ["conversationTokens": Self.weight(use, msgs, limit: profile.limit(for: size()), size: size()), "inputTokens": use["prompt_tokens"] ?? 0, "cachedInputTokens": cached, "outputTokens": use["completion_tokens"] ?? 0] as JSON] as JSON])
                 onCall?(["seconds": Date().timeIntervalSince(began), "usage": use, "timings": j["timings"] ?? [:] as JSON, "message": m])
                 var calls = m["tool_calls"] as? [JSON] ?? [], said = m["content"] as? String ?? ""
                 if calls.isEmpty, let (c, rest) = Self.leaked(said) { calls = [c]; said = rest }
@@ -299,10 +319,12 @@ public final class LocalClient: Backend, @unchecked Sendable {
                     return (c["id"] as? String ?? "", f["name"] as? String ?? "", args)
                 }
                 let sig = calls.map { "\(($0["function"] as? JSON)?["name"] ?? "")\(($0["function"] as? JSON)?["arguments"] ?? "")" }.joined()
-                repeats = sig == lastCall ? repeats + 1 : 0; lastCall = sig
+                let resting = !parsed.isEmpty && parsed.allSatisfy { $0.name == "wait" }
+                if resting { waits += 1 } else { rounds += 1 }
+                repeats = sig == lastCall && !resting ? repeats + 1 : 0; lastCall = sig
                 if repeats >= 3 { return finish(turn, nil, error: "The local model kept repeating the same step") }
                 for g in Self.grouped(parsed) {
-                    var out = "ok"
+                    var out = "ok", map: String?
                     if missed {
                         out = "NOT RUN: an earlier step failed. Replan from the new screenshot."
                     } else if lock.withLock({ !steers.isEmpty }) {
@@ -310,6 +332,15 @@ public final class LocalClient: Backend, @unchecked Sendable {
                     } else if g.tool == "answer" {
                         let text = (g.args["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         if text.isEmpty, !said.isEmpty { final = said } else if text.isEmpty, let problem { final = problem } else if text.isEmpty, emptied < 2 { emptied += 1; out = "The answer was empty. Finish anything still undone, then call answer with one short sentence for the user: what you did, or what they asked to know." } else { final = text }
+                        // The request may have begun on the first half of a sentence. It is not over until the user has finished it.
+                        if final != nil {
+                            _ = await dispatch("settle", [:], thread: id, turn: turn)
+                            if lock.withLock({ !steers.isEmpty }) { final = nil; out = "NOT RUN: the user had not finished speaking. The rest of what they said follows." }
+                        }
+                        // Work done over and over: put the true number before the model once, or it stops early and says it did them all.
+                        if final != nil, let n = Self.tally(used, request.components(separatedBy: "The user's request now:\n").last!), n.times != told {
+                            told = n.times; final = nil; out = n.text
+                        }
                         if final != nil, profile.help.verify > 0, steps >= profile.help.verify, !checked {
                             checked = true; final = nil
                             out = "Not finished yet. Compare the last screenshot with each thing the user asked for: the right item, every name, day, time and option, and whether it was saved. If something is missing or wrong, fix it now. If all of it is done, call answer again with the same text."
@@ -322,8 +353,13 @@ public final class LocalClient: Backend, @unchecked Sendable {
                         if profile.help.lenient { (scaled, note, early) = await repaired(scaled, turn) }
                         steps += 1
                         if (scaled["actions"] as? [JSON])?.contains(where: { ["type", "set_value"].contains($0["type"] as? String ?? "") }) == true { typedAny = true }
-                        let res = await dispatch(g.tool, scaled, thread: id, turn: turn)
+                        let call = g.tool + ((try? JSONSerialization.data(withJSONObject: scaled, options: .sortedKeys)).map { String(decoding: $0, as: UTF8.self) } ?? "")
+                        let waiting = (scaled["actions"] as? [JSON])?.allSatisfy { $0["type"] as? String == "wait" } == true
+                        let blocked = g.tool == "act" && dead == call && !waiting
+                        let res = blocked ? Agent.result("NOT RUN: you did exactly this a moment ago and nothing on screen changed. Do not repeat it: aim again from the screenshot, use read_ui and press, or try another way.", ok: false)
+                                          : await dispatch(g.tool, scaled, thread: id, turn: turn)
                         let items = res["contentItems"] as? [JSON] ?? []
+                        map = res["map"] as? String
                         if res["success"] as? Bool == false { missed = true; final = nil }
                         if profile.help.endOnDecline, let t = items.first?["text"] as? String, (early + [t]).contains(where: { $0.contains("The user DECLINED") }) { return finish(turn, "Not done: you said no.") }
                         out = toModel(items.compactMap { $0["text"] as? String }.joined(separator: "\n")); problem = Self.problem(out); shot = items.compactMap { $0["imageUrl"] as? String }.last ?? shot
@@ -331,22 +367,28 @@ public final class LocalClient: Backend, @unchecked Sendable {
                         if let note { out += "\n" + note }
                         if let zoom { out += "\n" + zoom }
                         if profile.help.nearby, g.tool == "act", let n = await nearest(scaled, out, turn) { out += "\n" + n }
-                        if profile.help.notice, g.tool == "act", let shot {
-                            let still = before.map { Self.same($0, shot) } ?? false
+                        if profile.help.notice, g.tool == "act" { out = Self.counted(out, &used) }
+                        if profile.help.notice, waiting, let shot {
+                            if res["unchanged"] as? Bool ?? before.map({ Self.same($0, shot) }) ?? false { out += "\nNothing has changed yet. If you are waiting for something to finish, wait again. Otherwise go on." }
+                            before = shot
+                        } else if profile.help.notice, g.tool == "act", !blocked, let shot {
+                            let still = res["unchanged"] as? Bool ?? before.map { Self.same($0, shot) } ?? false
+                            dead = still ? call : nil
                             stuck = still ? stuck + 1 : 0
                             let next = Self.leadsOn(out) // a focused field or a selected row usually needs a next step
                             finished = still && (stuck > 3 || repeats > (next ? 1 : 0))
                             if let w = Self.misplaced(out, filled: &filled) { out += "\n" + w }
-                            if still { out += "\n" + (finished ? "Nothing changes any more. Call answer: say in a few words what is done, or what you could not do." : Self.notice(scaled, out, again: stuck > 1)) } else if g.ids.count == 1, parsed.first?.name == "scroll" { repeats = 0 } // scrolling on is not repeating
+                            if still { out += "\n" + (finished ? "Nothing changes any more. Call answer: say in a few words what is done, or what you could not do." : Self.notice(scaled, out, again: stuck > 1)) } else { repeats = 0 } // the same step again is not repeating when it did something: scrolling on, or a list that moves up
                             before = shot
                         }
                     }
+                    if let map { out += "\n\n" + map }
                     lock.withLock { for (n, cid) in g.ids.enumerated() { history.append(["role": "tool", "tool_call_id": cid, "content": n == 0 ? out : "see the first result"]) } }
                 }
                 try Task.checkCancellation()
                 if let final, lock.withLock({ steers.isEmpty }) { return finish(turn, final) }
-                let passive = parsed.allSatisfy { ["look", "read_ui", "wait", "scroll"].contains($0.name) }; idle = passive ? idle + 1 : 0
-                if idle >= 4 { lock.withLock { history.append(["role": "user", "content": "[Freehand, not the user] You have looked \(idle) times in a row. Act now, or call answer and say what you could not find."]) } }
+                let passive = parsed.allSatisfy { ["look", "read_ui", "wait", "scroll"].contains($0.name) }; idle = resting ? idle : passive ? idle + 1 : 0
+                if idle >= 4, !resting { lock.withLock { history.append(["role": "user", "content": "[Freehand, not the user] You have looked \(idle) times in a row. Act now, or call answer and say what you could not find."]) } }
                 if let shot {
                     var m = Self.user("Screen after that step:", shot)
                     if profile.help.controls > 0 { m = Self.adding(await controlList(turn), to: m) }

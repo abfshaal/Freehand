@@ -10,6 +10,8 @@ public enum Cue: Equatable, Sendable {
     /// The user wants the text they dictated, or the prompt being drafted, changed.
     case change(String, draft: Bool)
     case chat(String), unfinished(String), ignored, stop
+    /// Something the user described without asking for anything. It is kept for the request that follows.
+    case noted(String)
     /// The user said yes or no to the question on screen.
     case answer(Bool)
 }
@@ -31,6 +33,7 @@ public final class Conversation: @unchecked Sendable {
     private var drafting = false // a prompt for another model is being composed
     private var dictating = false, openUntil = Date.distantPast, continuing: Bool? // continuing is decided when a phrase begins
     private var topic = "", lastText = "" // what is being dictated, and its latest words
+    private var noted: [(text: String, at: Date)] = []
     static let window = 20.0, promptTopic = "a prompt for another AI model"
 
     public init(transcribe: @escaping ([Float]) async -> String, classify: @escaping (String, String?, String?, Bool) async -> Heard, follow: @escaping (String, String, String) async -> Follow = { _, _, _ in .more }) {
@@ -57,6 +60,11 @@ public final class Conversation: @unchecked Sendable {
     private func emit(_ c: Cue) async { await onCue?(c) }
     /// The user announced a prompt for another model. All their words go on: which of them are the announcement is for the model that writes it to say.
     private func compose(_ words: String) async { drafting = true; dictating = false; lastText = words; await emit(.draft(words, continuing: false)) }
+    /// What the user described just before without asking for anything. It goes along with the request that follows, which often speaks of "that".
+    private func withNotes(_ s: String, _ now: Date) -> String {
+        let recent = noted.filter { now.timeIntervalSince($0.at) < 120 }.map(\.text); noted = []
+        return recent.isEmpty ? s : s + "\n(Just before this the user said, without asking for anything yet: \"\(recent.joined(separator: " "))\". \"That\", \"this\" or \"it\" in the request most likely means those words.)"
+    }
     private func begun(_ text: String) { dictating = Gate.isDictation(text); topic = text; lastText = "" }
 
     func take(_ heard: String, final: Bool, cut: Bool = false, now: Date = Date()) async {
@@ -110,12 +118,15 @@ public final class Conversation: @unchecked Sendable {
             let full = carry.text; var label = await classify(full, s.doing, s.said, false)
             // While a task runs, a finished phrase that looks cut off is most often a correction ("no wait, make that medium"). The model that is working decides.
             if label == .wait, s.doing != nil { label = .act }
+            // A description said while a task runs is most often about that task.
+            if label == .note, s.doing != nil { label = .act }
             if label != .wait { carry.clear() }
             if [.act, .chat].contains(label) { glued = cut; begun(full) }
             switch label {
-            case .prompt: glued = cut; await compose(full)
-            case .act: await emit(.request(full, whole: full, first: true, more: cut))
-            case .chat: await emit(.chat(full))
+            case .prompt: glued = cut; await compose(withNotes(full, now))
+            case .act: await emit(.request(withNotes(full, now), whole: full, first: true, more: cut))
+            case .chat: await emit(.chat(withNotes(full, now)))
+            case .note: noted.append((full, now)); await emit(.noted(full))
             case .wait: await emit(.unfinished(full))
             case .ignore: await emit(.ignored)
             case .stop: await emit(.stop)
@@ -139,7 +150,7 @@ public final class Conversation: @unchecked Sendable {
         guard await classify(full, s.doing, s.said, true) == .act else { return }
         let first = sent == 0
         sent = stable; carry.clear()
-        await emit(.request(full, whole: first ? full : whole, first: first, more: true))
+        await emit(.request(first ? withNotes(full, now) : full, whole: first ? full : whole, first: first, more: true))
     }
 
     static func trim(_ w: ArraySlice<String>) -> String {

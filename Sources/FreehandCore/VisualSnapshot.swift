@@ -20,6 +20,17 @@ public struct VisualSnapshot: Sendable {
         samples = colors
     }
 
+    /// How many sampled points differ from another view of the same screen. The menu bar is left out: its clock ticks.
+    public func difference(from other: VisualSnapshot) -> Int? {
+        guard map == other.map, samples.count == other.samples.count else { return nil }
+        var n = 0
+        for i in (min(rows, 12) * columns)..<samples.count {
+            let a = samples[i], b = other.samples[i]
+            if (0..<3).contains(where: { abs(Int(a[$0]) - Int(b[$0])) > 40 }) { n += 1 }
+        }
+        return n
+    }
+
     public func change(for action: Action, map: ScreenMap, width: Int, height: Int, pixel: (Int, Int) -> SIMD3<UInt8>) -> String? {
         guard self.map == map else { return "the display geometry changed" }
         guard [.click, .drag].contains(action.kind), let x = action.x, let y = action.y else { return nil }

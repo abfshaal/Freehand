@@ -26,7 +26,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     func applicationDidFinishLaunching(_ n: Notification) {
         let screen = desktop.screen
         switch Preferences.load().brain { // chosen in the setup window; FREEHAND_LOCAL_URL and FREEHAND_MODEL still override
-        case .server(let local): agent = Agent(desktop: desktop, ui: Bridge(app: self)) { LocalClient(url: local) { screen.map.image } }
+        case .server(let local): agent = Agent(desktop: desktop, ui: Bridge(app: self), maps: Maps()) { LocalClient(url: local) { screen.map.image } }
         case .terra(let model, let effort): agent = Agent(desktop: desktop, ui: Bridge(app: self), model: model, effort: effort)
         }
         desktop.onHighlight = { r, t in DispatchQueue.main.async { self.overlay.highlight(r, t) } }
@@ -189,9 +189,10 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
                                   : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
         case .chat(let s):
             lastUseful = Date(); asked = true; log("question")
-            begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If it is plainly text for the app they are using, such as a prompt for a coding agent in front, type it there instead.)", shown: s)
+            begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If they are only describing or explaining something and ask for nothing yet, type nothing and send nothing: answer in a word or two and wait, because they often say next what to do with it.)", shown: s)
         case .answer(let yes): lastUseful = Date(); log(yes ? "approved by voice" : "declined by voice"); overlay.answer(yes)
         case .unfinished(let s): log("unfinished"); if !busy { overlay.show(.listening, s, "Go on…") }
+        case .noted(let s): log("noted"); if !busy { overlay.show(.listening, s, "Noted. Say what to do with it.") }
         case .ignored: log("ignored"); if busy { overlay.show(.busy, request, "\(doing)   ·   Esc to stop") } else { rest(); await desktop.screen.end() }
         case .stop: lastUseful = Date(); if busy { agent.stopFlag.set(); stop() } else { rest() }
         }
@@ -248,6 +249,13 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             if oneShot != nil, let code { await agent.shutdown(); exit(code) }
         }
     }
+    /// The model wants to end a task that may have begun on half a sentence: wait for the rest of it to be heard and understood.
+    func settled() async {
+        guard live else { return }
+        let limit = Date().addingTimeInterval(20) // a television must not hold it up for ever
+        while live, Date() < limit, !agent.stopFlag.isSet, talking || Date().timeIntervalSince(lastSpeech) < 0.6 { try? await Task.sleep(for: .milliseconds(50)) }
+        await talk.finish()
+    }
     func confirm(_ reason: String) async -> Bool? {
         if live { // never interrupt someone mid-sentence with a question
             let before = pieces, limit = Date().addingTimeInterval(45) // a television must not hold it up for ever
@@ -272,4 +280,5 @@ struct Bridge: AgentUI, @unchecked Sendable {
     let app: App
     func show(_ event: AgentEvent) { DispatchQueue.main.async { app.handle(event) } }
     func confirm(_ reason: String) async -> Bool? { await app.confirm(reason) }
+    func settled() async { await app.settled() }
 }

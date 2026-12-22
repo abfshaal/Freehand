@@ -1,6 +1,6 @@
 import Foundation
 
-public enum Heard: String, Sendable, CaseIterable { case act, chat, prompt, wait, ignore, stop }
+public enum Heard: String, Sendable, CaseIterable { case act, chat, prompt, note, wait, ignore, stop }
 /// What a phrase is when it comes while the user is dictating text or drafting a prompt.
 public enum Follow: String, Sendable, CaseIterable { case more, change, command, done, ignore }
 
@@ -15,6 +15,7 @@ public struct Gate: Sendable {
     act = a complete request to do something on the computer, a correction of what it is doing now, or an answer to a question the assistant just asked
     chat = a complete question or remark addressed to the assistant that needs a written answer, not computer control
     prompt = the user wants a prompt written for another AI model or coding agent: they announce it ("start writing this prompt", "write the following prompt", "prompt it with", "draft a prompt that") and usually say what it should ask or tell. Only writing it, nothing else first.
+    note = the user describes or explains a problem, an observation or an idea in their own work, and asks for nothing yet; they may say next what to do with it. Anything about what the assistant did, is doing or should do is act, never note.
     wait = the sentence is unfinished; more words are coming
     ignore = not for the assistant: talking to someone else, thinking aloud, background speech, filler
     stop = wants the assistant to stop or cancel right now
@@ -26,6 +27,12 @@ public struct Gate: Sendable {
     "type hello world in the search box" -> act
     "open the terminal and run the tests" -> act
     "what does this error mean?" -> chat
+    "the login page is broken, nothing happens when I click submit" -> note
+    "I think the cache is never cleared after a deploy" -> note
+    "send that to the model" -> act
+    "tell the session about that" -> act
+    "you are clicking the wrong spot, click the blue box" -> act
+    "not that one, the second tab" -> act
     Reply with JSON only.
     """
     /// For a phrase still being spoken: far fewer early and false starts on half sentences, but too hesitant on whole ones.
@@ -34,6 +41,7 @@ public struct Gate: Sendable {
     act = tells the computer to do something, and it is already clear what to do and to which thing; or corrects what the assistant is doing now
     chat = a complete question for the assistant that needs a written answer, not computer control
     prompt = announces a prompt to be written for another AI model or coding agent ("start writing this prompt and", "write the following prompt"); the rest is still coming
+    note = describes or explains something about their work and asks for nothing
     wait = cut off before it is clear what to do or to which thing
     ignore = not for the assistant: talking to or about other people, physical things in the room, thinking aloud, background speech, filler
     stop = wants the assistant to stop or cancel right now
@@ -49,6 +57,7 @@ public struct Gate: Sendable {
     "can you bring me" -> ignore
     "put the plates" -> ignore
     "why is this page so slow" -> chat
+    "the export gives me an empty file" -> note
     "start writing this prompt and ask it" -> prompt
     "make the text" -> wait
     "make the text bigger" -> act

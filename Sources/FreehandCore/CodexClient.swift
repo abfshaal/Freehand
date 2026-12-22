@@ -17,8 +17,10 @@ public protocol Backend: AnyObject, Sendable {
     func terminate()
     /// The model runs on the user's own server and can read a screenshot ahead of the request.
     var primes: Bool { get }
+    /// How large a conversation may grow before the next request starts a new one, when the backend knows its own room.
+    var contextLimit: Int? { get }
 }
-extension Backend { public var primes: Bool { false } }
+extension Backend { public var primes: Bool { false }; public var contextLimit: Int? { nil } }
 
 /// Talks to the official codex binary over its app-server protocol (JSON lines on stdio).
 /// Codex owns the ChatGPT sign-in. Freehand never reads or stores the token.

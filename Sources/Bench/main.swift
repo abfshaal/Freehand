@@ -39,7 +39,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         switch a.kind {
         case .click, .drag: s = await call("ctx", "click", [a.toX ?? a.x!, a.toY ?? a.y!])
         case .press, .setValue: s = await call("ctx", "el", a.element!)
-        case .type, .key: s = await call("ctx", "focus", 0)
+        case .type, .key, .clear: s = await call("ctx", "focus", 0)
         default: s = await call("ctx", "", 0)
         }
         let d = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? JSON ?? [:]
@@ -63,6 +63,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         case .press: return try ok(await call("press", a.element!))
         case .setValue: return try ok(await call("setv", a.element!, a.text!))
         case .clipboardSet: await js("S.clip=\(lit(a.text!))"); return "ok"
+        case .clear: _ = await call("key", "cmd+a"); return await call("key", "delete")
         case .clipboardGet: return "clipboard: \(await js("S.clip") as? String ?? "")"
         case .applescript: throw CodexError(message: "scripts are not available")
         case .highlight: highlights += 1; return "ok"
@@ -107,9 +108,10 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         return rep
     }
     nonisolated func readUI(query: String?) async -> String { await call("ui", query ?? "") }
+    nonisolated func place() async -> Place { Place(app: await context(for: Action(.wait)).appName) }
     nonisolated func situation() async -> String {
         let p = await call("where").split(separator: "|")
-        return "Front app: \(p.first ?? ""). Window: \(p.last ?? ""). Cursor at 700,900. Screenshot is 1440x931. Local time: Thursday, 17 December 2026 at 9:30 AM"
+        return "Front app: \(p.first ?? ""). Window: \(p.last ?? ""). Cursor at 700,900. Screenshot is 1440x931. Local time: Thursday, 17 December 2026 at 9:30 AM. Browser: Safari."
     }
 }
 
@@ -117,6 +119,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
     var deny = false, confirms: [String] = [], acts: [String] = [], firstAct: Date?, ended: Date?, outcome = "", reply = "", calls: [JSON] = [], tok = (i: 0, c: 0, o: 0, n: 0), trace: [String] = []
     func clear() { confirms = []; acts = []; firstAct = nil; ended = nil; outcome = ""; reply = ""; calls = []; tok = (0, 0, 0, 0); trace = [] }
     var tap: ((AgentEvent) -> Void)?
+    var speaking = false, flush: (() async -> Void)? // --talk: a phrase is being said; wait for what was said to be understood
     func handle(_ e: AgentEvent) {
         tap?(e)
         switch e {
@@ -141,6 +144,11 @@ struct UI: AgentUI, @unchecked Sendable {
     let r: Runner
     func show(_ e: AgentEvent) { DispatchQueue.main.async { MainActor.assumeIsolated { r.handle(e) } } }
     func confirm(_ why: String) async -> Bool? { await MainActor.run { r.confirms.append(why); return !r.deny } }
+    func settled() async {
+        if ProcessInfo.processInfo.environment["BENCH_NO_SETTLE"] != nil { return } // for a before and after comparison
+        while await MainActor.run(body: { r.speaking }) { try? await Task.sleep(for: .milliseconds(30)) }
+        await MainActor.run { r.flush }?()
+    }
 }
 
 let goesOn = "\n(The user went on after a pause. Most likely this is more of the text they are dictating: type it word for word after what you typed, in the same place, with a space between. Do not retype anything. If sending was part of the request, send once the text is complete. If this is clearly a new command, do that instead; if it is clearly meant for someone else, ignore it.)"
@@ -148,13 +156,15 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
 @MainActor func bench() async {
     func opt(_ n: String) -> String? { CommandLine.arguments.firstIndex(of: n).flatMap { CommandLine.arguments.count > $0 + 1 ? CommandLine.arguments[$0 + 1] : nil } }
     let sim = Sim(), run = Runner(); await sim.load()
+    if CommandLine.arguments.contains("--bridge") { await bridge(sim); exit(0) }
     // --session: one long conversation on one Mac, where later requests lean on earlier ones. Nothing is reset between them.
     let session = CommandLine.arguments.contains("--session")
     let all = ((try? JSONSerialization.jsonObject(with: Data(await sim.call(session ? "session" : "tasks").utf8))) as? [JSON]) ?? []
     let only = opt("--only").map { Set($0.split(separator: ",").map(String.init)) }, out = opt("--out") ?? "/dev/stdout", shots = opt("--shots"), name = opt("--name") ?? "terra"
     if let d = opt("--snap") { for t in all { _ = await sim.call("begin", t["id"]!); try? await sim.shot(nil).write(to: URL(fileURLWithPath: "\(d)/\(t["id"]!).jpg")) }; exit(0) }
     let url = opt("--url").flatMap(URL.init(string:))
-    let agent = Agent(desktop: sim, ui: UI(r: run), limit: opt("--limit").flatMap(Int.init)) {
+    let maps = opt("--maps").map { Maps(dir: URL(fileURLWithPath: $0)) } // a folder of maps; without it there are none
+    let agent = Agent(desktop: sim, ui: UI(r: run), limit: opt("--limit").flatMap(Int.init), maps: maps) {
         guard let url else { return CodexClient() }
         let c = LocalClient(url: url) { Sim.size }; c.onCall = { j in DispatchQueue.main.async { MainActor.assumeIsolated { run.calls.append(j) } } }; return c
     }
@@ -183,6 +193,7 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
                 default: break
                 }
             }
+            run.flush = { await talk.finish() }
             talk.status = { await MainActor.run { (run.ended == nil ? "\(request) (working)" : nil, replies.last) } }
             func begin(_ text: String, shown: String, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) async {
                 request = shown; run.ended = nil
@@ -201,7 +212,7 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
                     case .draft(let words, let continuing): await begin(Agent.promptRequest(words, continuing: continuing), shown: words, drafting: true)
                     case .change(let words, let draft): await begin(Agent.changeRequest(words, draft: draft), shown: words, drafting: draft)
                     case .more(let s, let dictation): await begin(s + (dictation ? goesOn : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
-                    case .chat(let s): await begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If it is plainly text for the app they are using, such as a prompt for a coding agent in front, type it there instead.)", shown: s)
+                    case .chat(let s): await begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If they are only describing or explaining something and ask for nothing yet, type nothing and send nothing: answer in a word or two and wait, because they often say next what to do with it.)", shown: s)
                     case .stop: if run.ended == nil { agent.stopFlag.set(); await agent.stop() }
                     default: break
                     }
@@ -220,13 +231,13 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
                 }
                 // About three words a second; the speech model gives a new reading of the phrase so far every two words, and the whole phrase after a short silence.
                 let phrase = item as! String, words = phrase.split(separator: " ")
-                stamp("SAID  \(phrase)"); spoke = cues
+                stamp("SAID  \(phrase)"); spoke = cues; run.speaking = true
                 for n in stride(from: 2, to: words.count, by: 2) {
                     try? await Task.sleep(for: .milliseconds(620))
                     talk.feed([Float(heard.add(words[..<n].joined(separator: " ")))], final: false)
                 }
                 try? await Task.sleep(for: .milliseconds(words.count % 2 == 0 ? 620 : 310) + .milliseconds(600))
-                talk.feed([Float(heard.add(phrase))], final: true)
+                talk.feed([Float(heard.add(phrase))], final: true); run.speaking = false
             }
             await talk.finish()
             let limit = Date().addingTimeInterval(150)

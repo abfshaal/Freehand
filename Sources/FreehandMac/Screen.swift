@@ -7,7 +7,7 @@ import ScreenCaptureKit
 public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let lock = NSLock(), queue = DispatchQueue(label: "screen"), ci = CIContext()
     private var stream: SCStream?, latest: CVPixelBuffer?, lastChange = Date.distantPast
-    private var reference: VisualSnapshot?, generation = 0
+    private var reference: VisualSnapshot?, generation = 0, filter: SCContentFilter?
     /// Widest screenshot to send. Codex gets 1440 to save tokens. An open model needs about one pixel per screen point:
     /// on a 2560-wide display, Inkling hit 52 of 72 small browser targets at 1440, and all 72 at 2560.
     public static let modelWidth: CGFloat = {
@@ -43,14 +43,14 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         guard try lock.withLock({
             guard session == generation else { throw Stopped() }
             guard stream == nil else { return false }
-            stream = s; return true
+            stream = s; self.filter = filter; return true
         }) else { return }
         do { try await s.startCapture() }
         catch { lock.withLock { if stream === s { clear() } }; throw error }
         if lock.withLock({ stream !== s }) { try? await s.stopCapture(); throw Stopped() }
     }
     private func clear() {
-        generation += 1; stream = nil; latest = nil; reference = nil; lastChange = .distantPast
+        generation += 1; stream = nil; filter = nil; latest = nil; reference = nil; lastChange = .distantPast
     }
     public func end() async {
         let s = lock.withLock { () -> SCStream? in defer { clear() }; return stream }
@@ -92,6 +92,22 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             guard session == generation else { throw Stopped() }
             reference = view
         }
+    }
+
+    /// One frame without the pointer, as a fingerprint.
+    func bare() async -> VisualSnapshot? {
+        guard let f = lock.withLock({ filter }) else { return nil }
+        let m = map, c = SCStreamConfiguration()
+        c.width = Int(m.display.width); c.height = Int(m.display.height); c.showsCursor = false
+        guard let img = try? await SCScreenshotManager.captureImage(contentFilter: f, configuration: c) else { return nil }
+        let w = img.width, h = img.height
+        var data = [UInt8](repeating: 0, count: w * h * 4)
+        let drawn = data.withUnsafeMutableBytes { b -> Bool in
+            guard let g = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            g.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h)); return true
+        }
+        guard drawn else { return nil }
+        return VisualSnapshot(map: m, width: w, height: h) { x, y in let i = (y * w + x) * 4; return SIMD3(data[i], data[i + 1], data[i + 2]) }
     }
 
     func change(for action: Action, map: ScreenMap) -> String? {

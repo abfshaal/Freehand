@@ -27,23 +27,32 @@ public protocol Desktop: Sendable {
     func preview() async throws -> Data
     /// A reason to discard a model action based on the previous full-screen view.
     func changeSinceScreenshot(for a: Action) async -> String?
+    /// The screen without the pointer, for telling whether an action changed anything: the pointer moving would look like a change, and it hides what is under it. nil: not available.
+    func bareView() async -> VisualSnapshot?
     func readUI(query: String?) async -> String
     func situation() async -> String
+    /// The app and window in front, for choosing a map.
+    func place() async -> Place
     /// For requests that need no model. nil: always ask the model.
     func scene() async -> Scene?
 }
 extension Desktop {
     public func scene() async -> Scene? { nil }
+    public func place() async -> Place { Place() }
     public func previewAction(_ a: Action, stop: StopFlag) async throws {}
     public func preview() async throws -> Data { try await screenshot(region: nil) }
     public func changeSinceScreenshot(for a: Action) async -> String? { nil }
+    public func bareView() async -> VisualSnapshot? { nil }
 }
 
 public protocol AgentUI: Sendable {
     func show(_ event: AgentEvent)
     /// nil: the user is still talking, so it is too early to ask.
     func confirm(_ reason: String) async -> Bool?
+    /// Returns once the user is not in the middle of a sentence and what they said has been passed on.
+    func settled() async
 }
+extension AgentUI { public func settled() async {} }
 
 public enum AgentEvent: Equatable, Sendable { case thinking, acting(String), message(String), done(String), stopped, failed(String), trace(String), tokens(input: Int, cached: Int, output: Int) }
 
@@ -75,19 +84,23 @@ public actor Agent {
     private var coordinator = TaskCoordinator()
     private var reply = "", working = false
     private var context = 0 // size of the conversation at the last call
-    private let limit: Int // above this, the next request gets a new conversation that starts from notes
+    private let fixedLimit: Int? // set by a test or FREEHAND_CONTEXT; otherwise the backend says how much room it has
+    private var limit: Int { fixedLimit ?? codex?.contextLimit ?? 20_000 } // above this, the next request gets a new conversation that starts from notes
     private var past: [Past] = [], task: Past?, unread = false // unread: this conversation has not been given the notes yet
     private var queued: [(text: String, dictation: Bool, whole: String?, drafting: Bool)] = [] // said before the model had even started
     private var typedInto: String?   // the terminal session that quick dictation goes to
     private var wasQuick = false, runningDirect = false
     private var untold = 0           // requests finished without the model, which it has not heard about yet
     private var priming = false
+    private let maps: Maps?
+    private var mapped: Set<String> = [] // the maps this conversation already has
     private var stale: String? // a turn that ended before its ending was announced
     public nonisolated let stopFlag = StopFlag()
 
-    public init(desktop: Desktop, ui: AgentUI, model: String = "gpt-6.1-terra", effort: String = "low", limit: Int? = nil, backend: @escaping @Sendable () -> Backend = { CodexClient() }) {
+    public init(desktop: Desktop, ui: AgentUI, model: String = "gpt-6.1-terra", effort: String = "low", limit: Int? = nil, maps: Maps? = nil, backend: @escaping @Sendable () -> Backend = { CodexClient() }) {
         makeBackend = backend
-        self.limit = limit ?? ProcessInfo.processInfo.environment["FREEHAND_CONTEXT"].flatMap(Int.init) ?? 20_000
+        self.maps = maps
+        fixedLimit = limit ?? ProcessInfo.processInfo.environment["FREEHAND_CONTEXT"].flatMap(Int.init)
         self.desktop = desktop; self.ui = ui; self.model = model; self.effort = effort
     }
 
@@ -126,7 +139,7 @@ public actor Agent {
             ])
             threadID = (r["thread"] as? [String: Any])?["id"] as? String
             if threadID == nil { throw CodexError(message: "codex did not open a conversation") }
-            context = 0; unread = true
+            context = 0; unread = true; mapped = []
             if codex!.primes, let id = threadID { Task { [codex] in _ = try? await codex?.request("turn/prime", ["threadId": id]) } } // reads the instructions once, ahead of the first request
         }
     }
@@ -134,12 +147,12 @@ public actor Agent {
     static let draftHeader = "[Freehand: compose a prompt, not verbatim dictation]", draftMore = "Continue the same draft.", draftAgain = "Rewrite the draft."
     /// The user wants what was typed for them changed: a prompt being drafted, or text they dictated.
     public static func changeRequest(_ words: String, draft: Bool) -> String {
-        guard draft else { return "\(words)\n(The user is changing the text you just typed for them, not adding to it. Do not type these words themselves. Click in that text, select all of it with cmd+a (in a terminal that does nothing: press ctrl+c once instead, which empties what is typed there), and type it again in full with the change, keeping everything else that was there. If this is clearly a new command instead, do that.)" }
-        return "\(draftHeader) \(draftAgain) The user is changing the prompt that is already in the focused input. First empty that input with one key action (ctrl+c, pressed once, in a terminal, where cmd+a and delete do nothing; cmd+a anywhere else), then type the whole corrected prompt on one line with the type action. Keep everything the user did not change. Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nThe change: \(words)"
+        guard draft else { return "\(words)\n(The user is changing the text you just typed for them, not adding to it. Do not type these words themselves. Click in that text, empty it with clear, and type it again in full with the change, keeping everything else that was there. If this is clearly a new command instead, do that.)" }
+        return "\(draftHeader) \(draftAgain) The user is changing the prompt that is already in the focused input. First empty that input with clear, used once, then type the whole corrected prompt on one line with the type action. Keep everything the user did not change. Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nThe change: \(words)"
     }
     public static func promptRequest(_ words: String, continuing: Bool) -> String {
         let part = continuing ? "\(draftMore) Type only the new material, which is added after what is already there; never repeat existing text. Begin with a small letter if it carries on the last sentence." : "Compose a clear prompt addressed directly to the other AI."
-        return "\(draftHeader) \(part) Use only the type action to insert one line in the currently focused input. If no input is focused, ask the user to focus it. Turn the spoken ideas into natural wording and preserve all details. Leave out filler, the words that only announce the prompt (such as ‘start writing this prompt’) and framing such as ‘ask the model’. If the words announce a prompt but say nothing yet of what it should contain, type nothing and answer ‘Go on.’ Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nSpoken ideas: \(words)"
+        return "\(draftHeader) \(part) Insert one line with the type action. If the input the user means is not focused yet, click it first, then type. Do nothing else. Turn the spoken ideas into natural wording and preserve all details. Leave out filler, the words that only announce the prompt (such as ‘start writing this prompt’) and framing such as ‘ask the model’. If the words announce a prompt but say nothing yet of what it should contain, type nothing and answer ‘Go on.’ Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nSpoken ideas: \(words)"
     }
 
     /// A new request, or a correction if one is already running.
@@ -178,7 +191,8 @@ public actor Agent {
             let notes = Past.digest(unread ? past : past.suffix(untold))
             // The model must see the exact frame used for target validation.
             let image = try await shot
-            let input = [Self.text("\(notes)\(text)\n\n[\(await now)]"), ["type": "image", "url": Self.dataURL(image)]]
+            let map = await newMaps()
+            let input = [Self.text("\(notes)\(text)\n\n[\(await now)]" + (map.isEmpty ? "" : "\n\n" + map)), ["type": "image", "url": Self.dataURL(image)]]
             if stopFlag.isSet { working = false; return }
             let r = try await codex!.request("turn/start", ["threadId": threadID!, "effort": effort, "input": input])
             unread = false; untold = 0
@@ -196,9 +210,9 @@ public actor Agent {
         let waiting = queued; queued = []
         if !waiting.isEmpty { await submit(waiting.map(\.text).joined(separator: "\n"), dictation: waiting.allSatisfy(\.dictation), whole: waiting.last?.whole, drafting: waiting.contains(where: \.drafting)) }
     }
-    /// After a long break, or once the conversation is long, the next request starts a new one.
+    /// After a long break, or once the conversation is long, the next request starts a new one. The notes on what was done come along.
     private func freshen() {
-        if Date().timeIntervalSince(lastUse) > 600, lastUse != .distantPast { threadID = nil; past = []; typedInto = nil; untold = 0; lastUse = Date() }
+        if Date().timeIntervalSince(lastUse) > 600, lastUse != .distantPast { threadID = nil; typedInto = nil; lastUse = Date() }
         compact()
     }
 
@@ -282,7 +296,7 @@ public actor Agent {
         case "thread/tokenUsage/updated":
             if let u = (p["tokenUsage"] as? [String: Any])?["last"] as? [String: Any] {
                 func n(_ k: String) -> Int { (u[k] as? NSNumber)?.intValue ?? 0 }
-                context = n("inputTokens")
+                context = n("conversationTokens") > 0 ? n("conversationTokens") : n("inputTokens")
                 ui.show(.tokens(input: n("inputTokens"), cached: n("cachedInputTokens"), output: n("outputTokens")))
             }
         case "turn/completed":
@@ -323,6 +337,7 @@ public actor Agent {
                 if let x = num("x"), let y = num("y"), let w = num("width"), let h = num("height"), w > 4, h > 4 { region = CGRect(x: x, y: y, width: w, height: h) }
                 if region == nil { await noteFront() }
                 return Self.result(region == nil ? "Current screen" : "Zoomed region", image: try await desktop.screenshot(region: region))
+            case "settle": await ui.settled(); return Self.result("ok")
             case "read_ui":
                 if args["quiet"] == nil { ui.show(.acting("reading controls")) }
                 return Self.result(await desktop.readUI(query: args["query"] as? String))
@@ -330,14 +345,28 @@ public actor Agent {
                 // Parse everything first, so a malformed batch runs nothing.
                 let raw = args["actions"] as? [[String: Any]] ?? []
                 guard (1...20).contains(raw.count) else { return Self.result("Give 1 to 20 actions", ok: false) }
-                let (log, ok) = await runBatch(try raw.map(Action.parse))
+                let actions = try raw.map(Action.parse)
+                let watch = codex?.primes == true ? await desktop.bareView() : nil // a local model is told when its step changed nothing
+                let (log, ok) = await runBatch(actions)
                 if stopFlag.isSet { return Self.result(log + "\nThe user stopped this task", ok: false) }
                 await desktop.settle(brief: false)
                 await noteFront()
-                return Self.result(log, image: try await desktop.screenshot(region: nil), ok: ok)
+                var r = Self.result(log, image: try await desktop.screenshot(region: nil), ok: ok)
+                if ok, let watch, let d = await desktop.bareView().flatMap({ watch.difference(from: $0) }) { r["unchanged"] = d <= 8 } // a blinking caret is a few points
+                let map = await newMaps() // the step may have led to another app
+                if !map.isEmpty { r["map"] = map }
+                return r
             default: return Self.result("unknown tool", ok: false)
             }
         } catch { return Self.result("\(error)", ok: false) }
+    }
+
+    /// The maps for what is in front that this conversation has not been given yet. Only for a server the user runs: they describe the user's own setup.
+    private func newMaps() async -> String {
+        guard let maps, codex?.primes == true else { return "" }
+        let new = maps.maps(for: await desktop.place()).filter { mapped.insert($0.text).inserted }
+        if !new.isEmpty { ui.show(.trace("maps: \(new.map(\.name).joined(separator: ", "))")) }
+        return Maps.note(new)
     }
 
     private func noteFront() async {
@@ -409,6 +438,7 @@ public actor Agent {
         case .setValue: return "filled\(on) with \"\(Past.clip(a.text!, 400))\"\(app)"
         case .click, .press, .drag: return "\(a.kind.rawValue)\(on)\(app)"
         case .key: return "pressed \(a.keys!)\(app)"
+        case .clear: return "cleared what was typed\(app)"
         case .say: return "told the user \"\(Past.clip(a.text!, 200))\""
         case .applescript: return "ran an AppleScript"
         case .session: return a.text.map { "typed \"\(Past.clip($0, 400))\" in the terminal session \(a.element!)" } ?? "showed the terminal session \(a.element!)"

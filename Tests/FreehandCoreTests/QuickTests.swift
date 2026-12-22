@@ -52,6 +52,11 @@ final class QuickTests: XCTestCase {
         var none = Scene(); none.terminal = false
         XCTAssertNil(Quick.plan("go to the freefall session", none), "no sessions, nothing to go to")
     }
+    func testATabThatSoundsLikeASessionGoesToTheModel() {
+        func at(_ front: Bool) -> Scene { var s = scene(terminal: front); s.sessions.append(TerminalSession(name: "dashboardseed", folder: "", shown: false)); return s }
+        for front in [true, false] { for said in ["Switch to the Dash board tab.", "Go to the Dashboard tab", "open Dashboard"] { XCTAssertEqual(steps(Quick.plan(said, at(front))), "model", said) } }
+        XCTAssertEqual(steps(Quick.plan("Go to the dash board session", at(true))), "dashboardseed")
+    }
     func testWaitsForTheWholeName() {
         let s = scene()
         for said in ["Go to my ghost", "Open the new", "Go to even", "go to session", "Go to the fund"] { XCTAssertEqual(Quick.judge(said, s, partial: true), .wait, said) }

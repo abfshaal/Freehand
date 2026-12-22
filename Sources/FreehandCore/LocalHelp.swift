@@ -101,14 +101,6 @@ extension LocalClient {
     }
     static func image(_ m: JSON?) -> String? { (m?["content"] as? [JSON])?.compactMap { ($0["image_url"] as? JSON)?["url"] as? String }.last }
 
-    /// 'command space' or 'Cmd-Shift-T' to cmd+space, cmd+shift+t. Anything already valid is left alone.
-    static func fixedKeys(_ s: String) -> String {
-        if KeyMap.parse(s) != nil { return s }
-        var t = s.lowercased()
-        for (a, b) in ["⌘": "cmd+", "⇧": "shift+", "⌥": "opt+", "⌃": "ctrl+"] { t = t.replacingOccurrences(of: a, with: b) }
-        t = t.split(whereSeparator: { " +-_".contains($0) }).joined(separator: "+")
-        return KeyMap.parse(t) == nil ? s : t
-    }
     /// The one control whose name is in the description, if it is near the click.
     static func named(_ target: String, _ all: [Control], near p: (Double, Double)) -> Control? {
         if let m = target.firstMatch(of: #/^\W*(e\d+)\b/#) { return all.first { $0.id == String(m.1) } }
@@ -171,7 +163,7 @@ extension LocalClient {
         var all: [Control]?, typed = lastTyped
         for (i, original) in list.enumerated() {
             var a = original
-            if profile.help.dictation, let t = typed, a["type"] as? String == "key", let k = KeyMap.parse(Self.fixedKeys(a["keys"] as? String ?? "")), k.name == "return", k.flags.isEmpty, Self.onlyDictated(t, request) {
+            if profile.help.dictation, let t = typed, a["type"] as? String == "key", let k = KeyMap.parse(a["keys"] as? String ?? ""), k.name == "return", k.flags.isEmpty, Self.onlyDictated(t, request) {
                 note = "Return was not pressed: the user asked for the words to be typed, not sent. If they are all there, call answer."
                 typed = nil; continue
             }
@@ -186,7 +178,6 @@ extension LocalClient {
                     a["x"] = column[column.count / 2].x; a["y"] = column[column.count / 2].y
                 }
             }
-            if let k = a["keys"] as? String { a["keys"] = Self.fixedKeys(k) }
             if profile.help.zoom, a["type"] as? String == "click", let t = a.removeValue(forKey: "target") as? String, let x = (a["x"] as? NSNumber)?.doubleValue, let y = (a["y"] as? NSNumber)?.doubleValue {
                 if all == nil { all = Self.controls(await readUI("", turn)) }
                 if let c = Self.named(t, all!, near: (x, y)) { a["x"] = c.x; a["y"] = c.y }
@@ -282,7 +273,7 @@ extension LocalClient {
               out.split(separator: "\n").last?.contains("-> unidentified control") == true else { return nil }
         let c = Self.controls(await readUI("", turn)).filter { !$0.label.isEmpty }.map { ($0, hypot(($0.x - x) / 3, $0.y - y)) }.filter { $0.1 < 90 }.sorted { $0.1 < $1.1 }.prefix(3)
         if c.isEmpty { return nil }
-        return "That click landed on no known control. The closest ones are:\n" + toModel(c.map(\.0.line).joined(separator: "\n")) + "\nIf you meant one of these, use press with its id. If the screenshot already shows what you wanted, carry on."
+        return "That click landed on no known control. The closest ones are:\n" + toModel(c.map(\.0.line).joined(separator: "\n")) + "\nIf you meant one of these, use press_control with its id. If the screenshot already shows what you wanted, carry on."
     }
     /// Text typed into a field that was already filled in is nearly always in the wrong place.
     static func misplaced(_ log: String, filled: inout Set<String>) -> String? {
@@ -297,6 +288,21 @@ extension LocalClient {
             }
         }
         return wrong.map { "That text went into \"\($0)\", which you had already filled in. Use set_value to put \"\($0)\" right, and set_value with the id of the field the text belongs in." }
+    }
+    /// Nothing on the page may show how far a long job is, and a model loses count. Says how often a control with this name was used before in this request.
+    static func counted(_ log: String, _ used: inout [String: Int]) -> String {
+        log.split(separator: "\n", omittingEmptySubsequences: false).map { l -> String in
+            guard let m = l.firstMatch(of: #/^\d+\. (?:click|press): ok.* -> (\w+ ".+") in /#), !m.1.hasPrefix("Text") else { return String(l) }
+            let n = used[String(m.1), default: 0] + 1; used[String(m.1)] = n
+            guard n > 1 else { return String(l) }
+            let end = (11...13).contains(n % 100) ? "th" : [1: "st", 2: "nd", 3: "rd"][n % 10] ?? "th"
+            return l + " (\(n)\(end) time in this request)"
+        }.joined(separator: "\n")
+    }
+    /// What to check before a job of many equal steps is called finished. Nothing for work that was not repeated.
+    static func tally(_ used: [String: Int], _ asked: String) -> (times: Int, text: String)? {
+        guard let m = used.max(by: { ($0.value, $1.key) < ($1.value, $0.key) }), m.value > 2 else { return nil }
+        return (m.value, "Not finished yet, check the number first. The user asked: \"\(asked)\" You have used \(m.key) \(m.value) times so far. If they asked for more, go on with the next one now. If that is all of them, call answer again, and never say a number you did not reach.")
     }
     static func leadsOn(_ log: String) -> Bool { log.contains("scroll: ok") || log.contains(#/(click|press): ok.* -> (TextField|TextArea|Row|RadioButton|Tab|MenuItem) /#) }
     static func notice(_ args: JSON, _ log: String, again: Bool) -> String {

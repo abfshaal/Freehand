@@ -59,6 +59,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         if let before { lock.withLock { observedFocus = before } }
         return data
     }
+    public func bareView() async -> VisualSnapshot? { await screen.bare() }
     public func changeSinceScreenshot(for a: Action) async -> String? {
         if let seen = lock.withLock({ observedFocus }), let reason = seen.change(to: focus(), for: a.kind) { return reason }
         return screen.change(for: a, map: screen.map)
@@ -77,9 +78,16 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         let names = tuios.sessions(), list = names.isEmpty ? "" : " Terminal sessions: \(names.map(\.name).joined(separator: ", ")). On screen: \(names.first(where: \.shown)?.name ?? "none")."
         let m = screen.map, title = frontWindow()?.string(kAXTitleAttribute) ?? ""
         let c = CGEvent(source: nil)?.location ?? .zero, p = m.toImage(CGRect(origin: c, size: .zero)).origin
-        return "Front app: \(front?.localizedName ?? "none"). Window: \(title.prefix(120)). Cursor at \(Int(p.x)),\(Int(p.y)). Screenshot is \(Int(m.image.width))x\(Int(m.image.height)). Local time: \(Date().formatted(date: .complete, time: .shortened)).\(list)"
+        return "Front app: \(front?.localizedName ?? "none"). Window: \(title.prefix(120)). Cursor at \(Int(p.x)),\(Int(p.y)). Screenshot is \(Int(m.image.width))x\(Int(m.image.height)). Local time: \(Date().formatted(date: .complete, time: .shortened)).\(list)\(Self.browser)"
     }
 
+    public func place() async -> Place { Place(app: front?.localizedName ?? "", window: frontWindow()?.string(kAXTitleAttribute) ?? "") }
+
+    /// The browser that opens links. Without it a model asked for a tab from another app guesses one.
+    static var browser: String {
+        guard let u = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!) else { return "" }
+        return " Browser: \(u.deletingPathExtension().lastPathComponent)."
+    }
     static let browsers: Set<String> = ["com.apple.Safari", "com.google.Chrome", "company.thebrowser.Browser", "company.thebrowser.dia", "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox"]
     public func scene() async -> Scene? {
         var s = Scene(); guard let f = front else { return nil }
@@ -177,7 +185,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         switch a.kind {
         case .click, .drag: target = AXNode.at(screen.map.toScreen(a.toX ?? a.x!, a.toY ?? a.y!))?.control
         case .press, .setValue: target = element(a.element)
-        case .type, .key: target = front.flatMap { AXNode.app($0.processIdentifier).node(kAXFocusedUIElementAttribute) }
+        case .type, .key, .clear: target = front.flatMap { AXNode.app($0.processIdentifier).node(kAXFocusedUIElementAttribute) }
         case .session: if let h = tuios.host() { c.bundleID = h.bundleIdentifier ?? ""; c.appName = h.localizedName ?? "" }
         default: break
         }
@@ -200,6 +208,19 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             if elements.count > 1500 { elements = [:]; numbers = [:] }
             counter += 1; let k = "e\(counter)"; numbers[h, default: []].append(k); elements[k] = n; return k
         }
+    }
+    /// The words in the front window, as the app itself reports them: exact, where a model reading pixels is not.
+    func screenText() -> String {
+        guard let w = frontWindow() else { return "" }
+        let deadline = Date().addingTimeInterval(0.4)
+        var queue = [w], i = 0, text = ""
+        if let f = front.flatMap({ AXNode.app($0.processIdentifier).node(kAXFocusedUIElementAttribute) }) { queue.insert(f, at: 0) }
+        while i < queue.count, Date() < deadline, i < 3000, text.utf8.count < 200_000 {
+            let n = queue[i]; i += 1
+            if !n.isSecure { let v = n.string(kAXValueAttribute); if !v.isEmpty { text += v + "\n" } }
+            queue += n.nodes(kAXChildrenAttribute)
+        }
+        return text
     }
     public func readUI(query: String?) async -> String {
         wake()
@@ -308,6 +329,10 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             try Input.type(a.text!, stop: stop)
             if !["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) { return "sent, but no text field reported focus; check that it landed" }
         case .key: Input.key(KeyMap.parse(a.keys!)!)
+        case .clear: // a terminal has no select-all for its input line; ctrl+c empties it
+            if Safety.terminals.contains(front?.bundleIdentifier ?? "") { Input.key(KeyMap.parse("ctrl+c")!) } else {
+                Input.key(KeyMap.parse("cmd+a")!); try await pause(0.05, stop); Input.key(KeyMap.parse("delete")!)
+            }
         case .openApp: return try await openApp(a.text!, stop)
         case .openURL:
             let s = a.text!
@@ -327,7 +352,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             try await pause(0.4, stop)
         case .menu: return try await menu(a.path, stop)
         case .press:
-            guard let e = element(a.element) else { throw CodexError(message: "unknown element; call read_ui again") }
+            guard let e = element(a.element) else { throw CodexError(message: "no control has that id: ids come from read_ui. This is for controls in the window; the keyboard has its own tool") }
             // Pop-up menus opened through accessibility do not always take the click that follows; opened by a real click they do.
             if ["AXPopUpButton", "AXMenuButton"].contains(e.role) || !e.press() { // some controls only answer to a real click
                 guard let r = e.frame else { throw CodexError(message: "that control is gone; call read_ui again") }
@@ -346,7 +371,10 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             guard let code = ["playpause": 16, "next": 17, "previous": 18, "mute": 7][a.op!] else { throw CodexError(message: "unknown media op") }
             Input.media(Int32(code))
         case .setVolume: _ = try await osascript("set volume output volume \(Int(max(0, min(100, a.value!))))", stop)
-        case .clipboardSet: NSPasteboard.general.clearContents(); NSPasteboard.general.setString(a.text!, forType: .string)
+        case .clipboardSet:
+            let seen = Exact.match(a.text!, in: screenText())
+            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(seen ?? a.text!, forType: .string)
+            if let seen { return "copied \"\(seen)\", which is what the screen shows; what you wrote differed from it" }
         case .clipboardGet: return "clipboard: \((NSPasteboard.general.string(forType: .string) ?? "(no text)").prefix(8000))"
         case .applescript: return try await osascript(a.text!, stop)
         case .highlight:

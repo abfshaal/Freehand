@@ -21,9 +21,6 @@ final class LocalHelpTests: XCTestCase {
         let c = C.controls(ui)
         XCTAssertEqual(c.count, 5); XCTAssertEqual(c[1].value, "Personal"); XCTAssertEqual(c[0].x, 301); XCTAssertEqual(c[3].value, "")
     }
-    func testKeys() {
-        XCTAssertEqual(C.fixedKeys("command space"), "command+space"); XCTAssertEqual(C.fixedKeys("cmd+shift+t"), "cmd+shift+t"); XCTAssertEqual(C.fixedKeys("nonsense here"), "nonsense here")
-    }
     func testSetValueOnSwitchesPressesOnlyWhenNeeded() {
         let box = C.controls(ui)[2]
         XCTAssertEqual(C.setting(["type": "set_value", "element": "e63", "text": "on"], box).first?["type"] as? String, "press")

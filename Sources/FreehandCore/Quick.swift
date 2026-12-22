@@ -148,8 +148,8 @@ public enum Quick {
         let hit = find(place.filter { !articles.contains($0) }, in: scene.sessions) ?? (named.isEmpty ? nil : find(named, in: scene.sessions)) ?? (bare.isEmpty ? nil : find(bare, in: scene.sessions))
         if hit == nil, bare.isEmpty, place.contains(where: { digits[$0] != nil || Int($0) != nil }) { return nil } // a numbered session that was not found is not "the one in front"
         if let hit {
-            // Without a word like "session", and with another app in front, only a name said exactly will do.
-            guard explicit || scene.terminal || hit.score >= 0.97 else { return nil }
+            // Without a word like "session" only a name said exactly will do, also in the terminal: "the Dashboard tab" is not the session dashboardseed.
+            guard explicit || hit.score >= 0.97 else { return nil }
             return dictated.isEmpty ? Plan([session(hit.session.name)], hit.session.name, session: hit.session.name) : typed(hit.session.name, dictated)
         }
         if bare.isEmpty, explicit, place != ["claude"], let now = scene.shown { // "go to my terminal"

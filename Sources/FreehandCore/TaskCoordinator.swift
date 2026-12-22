@@ -80,9 +80,11 @@ struct TaskCoordinator {
         }
         // A draft is one line of text. Return is let through to the usual check, which asks the user before anything is sent.
         let keys = a.kind == .key ? a.keys?.lowercased() ?? "" : ""
-        if drafting, a.kind != .wait, !["return", "enter"].contains(keys), !(rewriting && ["ctrl+c", "cmd+a"].contains(keys)) {
+        // A click is let through only when it lands on a text input: that focuses the place the draft goes.
+        let field = a.kind == .click && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(context.targetRole)
+        if drafting, a.kind != .wait, !field, !["return", "enter"].contains(keys), !(rewriting && (a.kind == .clear || ["ctrl+c", "cmd+a"].contains(keys))) {
             guard a.kind == .type, let text = a.text, !text.contains(where: { $0.isNewline || $0 == "\t" }) else {
-                return .block("Draft only: use one line of plain text in the focused input.")
+                return .block("Draft only: click the input if it is not focused, then type one line of plain text.")
             }
         }
         let verdict = Safety.assess(a, context)
