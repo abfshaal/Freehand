@@ -15,6 +15,8 @@ final class FakeDesktop: Desktop, @unchecked Sendable {
     var briefWaits = 0
     var duringSettle: (() -> Void)?
     func settle(brief: Bool) async { if brief { briefWaits += 1; duringSettle?() } }
+    var order: [String] = []
+    func cursorToEnd() async { order = done.map(\.kind.rawValue) + ["end"] }
     var changedTarget: String?
     func preview() async throws -> Data { Data([9]) }
     func changeSinceScreenshot(for a: Action) async -> String? { changedTarget }
@@ -449,6 +451,35 @@ final class CoreTests: XCTestCase {
         if case .block = t.assess(Action(.clear), SafetyContext(appName: "Terminal")) {} else { XCTFail("adding to a draft never empties it") }
         t.begin(drafting: true, rewriting: true)
         if case .block = t.assess(Action(.clear), SafetyContext(appName: "Terminal")) { XCTFail("a rewrite may empty the input") }
+    }
+    /// A click in the text already typed put the next words into the middle of a word.
+    func testMoreOfADraftGoesBehindWhatIsThere() async throws {
+        XCTAssertTrue(Agent.promptRequest("x", continuing: false).contains("click it first"), "the first part may have to focus the input")
+        XCTAssertFalse(Agent.promptRequest("x", continuing: true).contains("click it"), "the next part is already in it")
+        XCTAssertFalse(Agent.changeRequest("x", draft: false).contains("Click"))
+        let d = FakeDesktop(), b = FakeBackend(); d.ctx = SafetyContext(bundleID: "com.mitchellh.ghostty", appName: "Ghostty", targetRole: "AXTextArea"); b.hold = true
+        let a = Agent(desktop: d, ui: FakeUI()) { b }
+        await a.submit(Agent.promptRequest("Consider a dark mode", continuing: false), drafting: true)
+        _ = await a.run(tool: "act", ["actions": [["type": "click", "x": 5, "y": 5]]])
+        XCTAssertEqual(d.order, ["click", "end"], "after a click the cursor goes to the end, before anything is typed")
+        d.order = []
+        _ = await a.run(tool: "act", ["actions": [["type": "type", "text": "Consider a dark mode"]]]); XCTAssertEqual(d.order, [], "typing alone needs no key")
+    }
+    func testADraftThatHasNoTextYetMayStillClickItsInput() async {
+        let d = FakeDesktop(), b = FakeBackend(); b.hold = true; let a = Agent(desktop: d, ui: FakeUI()) { b }
+        for (i, typed) in [nil, "Do the tests pass?", "And the build?"].enumerated() {
+            await a.submit(Agent.promptRequest("x", continuing: i > 0), drafting: true)
+            if let typed { _ = await a.run(tool: "act", ["actions": [["type": "type", "text": typed]]]) }
+            await a.notified("turn/completed", ["threadId": "t1", "turn": ["id": "u\(i)", "status": "completed"]])
+        }
+        XCTAssertEqual(b.turns.map { $0.text.contains("click it first") }, [true, true, false], "nothing was typed for the first part")
+        XCTAssertEqual(b.turns.map { $0.text.contains(Agent.draftMore) }, [false, false, true])
+        XCTAssertEqual(d.done.compactMap(\.text).joined(), "Do the tests pass? And the build?")
+    }
+    func testAClickOutsideADraftLeavesTheCursorWhereItIs() async {
+        let d = FakeDesktop(); d.ctx = SafetyContext(appName: "Notes", targetRole: "AXTextArea"); let a = Agent(desktop: d, ui: FakeUI()) { FakeBackend() }
+        _ = await a.run(tool: "act", ["actions": [["type": "click", "x": 5, "y": 5]]])
+        XCTAssertEqual(d.done.map(\.kind), [.click]); XCTAssertEqual(d.order, [])
     }
     func testADescriptionIsKeptForTheRequestThatFollows() async {
         var cues: [Cue] = []

@@ -60,6 +60,8 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         return data
     }
     public func bareView() async -> VisualSnapshot? { await screen.bare() }
+    /// ctrl+e is the end of the whole text in a terminal or an agent chat, also when it wraps; the End key stops at the end of the row on screen.
+    public func cursorToEnd() async { Input.key(KeyMap.parse(Safety.terminals.contains(front?.bundleIdentifier ?? "") ? "ctrl+e" : "cmd+down")!) }
     public func changeSinceScreenshot(for a: Action) async -> String? {
         if let seen = lock.withLock({ observedFocus }), let reason = seen.change(to: focus(), for: a.kind) { return reason }
         return screen.change(for: a, map: screen.map)

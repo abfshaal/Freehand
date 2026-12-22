@@ -13,7 +13,8 @@ struct TaskCoordinator {
     // current plan (including an input already in flight), not its replacement.
     private(set) var revision = StopFlag()
     var seenApp = "", declined = false, drafting = false
-    private var draftTyped = false, stopHeld = false // part of this draft is already in the input; its last full stop was left off
+    private(set) var draftTyped = false
+    private var stopHeld = false // draftTyped: part of this draft is already in the input; stopHeld: its last full stop was left off
     private var rewriting = false // the draft is being replaced, so the input may be emptied first
     private let onlyApp = ProcessInfo.processInfo.environment["FREEHAND_ONLY_APP"]
     static let inputs: Set<Action.Kind> = [.click, .drag, .scroll, .type, .key, .press, .setValue, .menu, .window, .session]
@@ -84,7 +85,7 @@ struct TaskCoordinator {
         let field = a.kind == .click && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(context.targetRole)
         if drafting, a.kind != .wait, !field, !["return", "enter"].contains(keys), !(rewriting && (a.kind == .clear || ["ctrl+c", "cmd+a"].contains(keys))) {
             guard a.kind == .type, let text = a.text, !text.contains(where: { $0.isNewline || $0 == "\t" }) else {
-                return .block("Draft only: click the input if it is not focused, then type one line of plain text.")
+                return .block(draftTyped ? "Draft only: its input still has the keyboard, so go on with the type action, one line of plain text" : "Draft only: click the input if it is not focused, then type one line of plain text")
             }
         }
         let verdict = Safety.assess(a, context)

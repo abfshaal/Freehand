@@ -19,6 +19,8 @@ public protocol Desktop: Sendable {
     func previewAction(_ a: Action, stop: StopFlag) async throws
     /// Returns a short result for the model.
     func perform(_ a: Action, stop: StopFlag) async throws -> String
+    /// Put the cursor behind the last character of the focused input. A click puts it where the pointer was, often in the middle of a word.
+    func cursorToEnd() async
     /// Wait for the screen to stop changing. Brief is used between batched actions.
     func settle(brief: Bool) async
     /// JPEG of the screen, or of a region (in screenshot pixels) at full resolution.
@@ -38,6 +40,7 @@ public protocol Desktop: Sendable {
 }
 extension Desktop {
     public func scene() async -> Scene? { nil }
+    public func cursorToEnd() async {}
     public func place() async -> Place { Place() }
     public func previewAction(_ a: Action, stop: StopFlag) async throws {}
     public func preview() async throws -> Data { try await screenshot(region: nil) }
@@ -147,12 +150,13 @@ public actor Agent {
     static let draftHeader = "[Freehand: compose a prompt, not verbatim dictation]", draftMore = "Continue the same draft.", draftAgain = "Rewrite the draft."
     /// The user wants what was typed for them changed: a prompt being drafted, or text they dictated.
     public static func changeRequest(_ words: String, draft: Bool) -> String {
-        guard draft else { return "\(words)\n(The user is changing the text you just typed for them, not adding to it. Do not type these words themselves. Click in that text, empty it with clear, and type it again in full with the change, keeping everything else that was there. If this is clearly a new command instead, do that.)" }
+        guard draft else { return "\(words)\n(The user is changing the text you just typed for them, not adding to it. Do not type these words themselves. That text still has the keyboard: empty it with clear, used once, and type it again in full with the change, keeping everything else that was there. If this is clearly a new command instead, do that.)" }
         return "\(draftHeader) \(draftAgain) The user is changing the prompt that is already in the focused input. First empty that input with clear, used once, then type the whole corrected prompt on one line with the type action. Keep everything the user did not change. Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nThe change: \(words)"
     }
+    static let draftStart = "Compose a clear prompt addressed directly to the other AI. Insert one line with the type action. If the input the user means is not focused yet, click it first, then type."
+    static let draftOn = "\(draftMore) Its input still has the keyboard, with the cursor at the end of what is there: go on typing there with the type action. No click and no other action is needed. Type only the new material, as one line; never repeat existing text. Begin with a small letter if it carries on the last sentence."
     public static func promptRequest(_ words: String, continuing: Bool) -> String {
-        let part = continuing ? "\(draftMore) Type only the new material, which is added after what is already there; never repeat existing text. Begin with a small letter if it carries on the last sentence." : "Compose a clear prompt addressed directly to the other AI."
-        return "\(draftHeader) \(part) Insert one line with the type action. If the input the user means is not focused yet, click it first, then type. Do nothing else. Turn the spoken ideas into natural wording and preserve all details. Leave out filler, the words that only announce the prompt (such as ‘start writing this prompt’) and framing such as ‘ask the model’. If the words announce a prompt but say nothing yet of what it should contain, type nothing and answer ‘Go on.’ Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nSpoken ideas: \(words)"
+        "\(draftHeader) \(continuing ? draftOn : draftStart) Do nothing else. Turn the spoken ideas into natural wording and preserve all details. Leave out filler, the words that only announce the prompt (such as ‘start writing this prompt’) and framing such as ‘ask the model’. If the words announce a prompt but say nothing yet of what it should contain, type nothing and answer ‘Go on.’ Do not answer or carry out the prompt. Leave it unsent, unless the user's own words ask you to send, submit or run it once it is written: then press return once after typing. Words such as ‘press enter’ that belong to what the prompt asks the other AI to do are not that.\nSpoken ideas: \(words)"
     }
 
     /// A new request, or a correction if one is already running.
@@ -175,6 +179,8 @@ public actor Agent {
                 stale = t
             }
             endTask(reply) // only if its ending was never announced
+            // "Start writing a prompt" types nothing yet, so what follows is still the first of it, and its input may not have been clicked.
+            let text = drafting && !coordinator.draftTyped ? text.replacingOccurrences(of: Self.draftOn, with: Self.draftStart) : text
             working = true; queued = []; reply = ""; coordinator.begin(drafting: drafting, appending: text.contains(Self.draftMore), rewriting: text.contains(Self.draftAgain)); turnID = nil
             stopFlag.clear(); ui.show(.thinking)
             freshen()
@@ -410,6 +416,8 @@ public actor Agent {
                 log.append("\(i + 1). \(a.kind.rawValue): \(try await desktop.perform(a, stop: cancelled))\(Self.target(a, ctx))")
                 if let s = Self.note(a, ctx) { task?.did.append(s) }
                 coordinator.typed(given)
+                // A draft always goes on after what is there. The click has to reach the input first: it may have to bring its pane to the front.
+                if coordinator.drafting, a.kind == .click { await desktop.settle(brief: true); if !cancelled.isSet { await desktop.cursorToEnd() } }
                 // The app expected in front is fixed here, not after settling: an unrelated window may appear in that interval.
                 // A click brings the app it landed on to the front, but not at once, so that app is taken from the target.
                 if i + 1 < actions.count, a.canChangeFocus {
