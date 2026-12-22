@@ -83,7 +83,17 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         return "Front app: \(front?.localizedName ?? "none"). Window: \(title.prefix(120)). Cursor at \(Int(p.x)),\(Int(p.y)). Screenshot is \(Int(m.image.width))x\(Int(m.image.height)). Local time: \(Date().formatted(date: .complete, time: .shortened)).\(list)\(Self.browser)"
     }
 
-    public func place() async -> Place { Place(app: front?.localizedName ?? "", window: frontWindow()?.string(kAXTitleAttribute) ?? "") }
+    public func place() async -> Place {
+        guard let f = front else { return Place() }
+        let w = frontWindow(); var p = Place(app: f.localizedName ?? "", window: w?.string(kAXTitleAttribute) ?? "", bundleID: f.bundleIdentifier ?? "", address: w?.string(kAXDocumentAttribute) ?? "")
+        if Safety.terminals.contains(p.bundleID) { // a terminal's address is only the folder it is in; what the user goes back to is the session
+            let shown = tuios.sessions().first(where: \.shown)?.name
+            p.address = shown.flatMap { tuios.host()?.processIdentifier == f.processIdentifier ? Memory.sessionMark + $0 : nil } ?? ""
+        }
+        return p
+    }
+    /// What the user had open. Set by the app; an id from it is what a reopen action carries.
+    public var memory: Memory?
 
     /// The browser that opens links. Without it a model asked for a tab from another app guesses one.
     static var browser: String {
@@ -189,6 +199,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         case .press, .setValue: target = element(a.element)
         case .type, .key, .clear: target = front.flatMap { AXNode.app($0.processIdentifier).node(kAXFocusedUIElementAttribute) }
         case .session: if let h = tuios.host() { c.bundleID = h.bundleIdentifier ?? ""; c.appName = h.localizedName ?? "" }
+        case .reopen: if let v = memory?.find(a.element ?? "") { c.bundleID = v.bundleID; c.appName = v.app; c.targetLabel = v.address.hasPrefix("file:") ? (URL(string: v.address)?.lastPathComponent ?? v.title) : v.title }
         default: break
         }
         if let t = target {
@@ -307,6 +318,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             badge(KeyMap.parse(a.keys!)!)
         case .press: try show(element(a.element), "", click: true, stop)
         case .setValue: try show(element(a.element), "Typing", stop)
+        case .reopen: if let v = memory?.find(a.element ?? "") { badge("Back to \(v.session ?? v.title)", v.app) }
         default: if let b = a.badge { badge(b, "") }
         }
     }
@@ -385,6 +397,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             let p = m.toScreen(x, y), q = m.toScreen(x + w, y + h)
             onHighlight?(CGRect(x: p.x, y: p.y, width: q.x - p.x, height: q.y - p.y), a.text)
         case .session: return try await session(a.element!, a.text, stop)
+        case .reopen: return try await reopen(a.element!, stop)
         case .say: onSay?(a.text!)
         case .wait: try await pause(min(5, max(0, a.value ?? 0.5)), stop)
         }
@@ -425,6 +438,76 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         }
         if front?.processIdentifier == app.processIdentifier { return "\(name) is in front but has no window" }
         throw CodexError(message: "\(name) did not come to the front")
+    }
+
+    // MARK: Going back
+
+    /// To the open tab or window if it is still there, or opened again in the same app.
+    private func reopen(_ id: String, _ stop: StopFlag) async throws -> String {
+        guard let v = memory?.find(id) else { throw CodexError(message: "nothing in the list has the id \(id)") }
+        if let s = v.session { return try await session(s, nil, stop) }
+        let app = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == v.bundleID && $0.activationPolicy == .regular }
+        if let app, let w = try await Self.window(with: v, in: app.processIdentifier, stop) {
+            if (w.get(kAXMinimizedAttribute) as? Bool) == true { w.set(kAXMinimizedAttribute, kCFBooleanFalse) }
+            AXUIElementPerformAction(w.ref, kAXRaiseAction as CFString); try await inFront(app, stop)
+            return "\"\(v.title)\" is in front in \(v.app); it was still open"
+        }
+        guard let u = URL(string: v.address), let home = NSWorkspace.shared.urlForApplication(withBundleIdentifier: v.bundleID), !u.isFileURL || FileManager.default.fileExists(atPath: u.path) else {
+            return try await openApp(v.app, stop) + ", but \"\(v.title)\" is no longer open there"
+        }
+        let opened = try await NSWorkspace.shared.open([u], withApplicationAt: home, configuration: NSWorkspace.OpenConfiguration())
+        try await inFront(opened, stop); try await pause(0.5, stop)
+        return "opened \"\(v.title)\" again in \(v.app); it had been closed"
+    }
+    private func inFront(_ app: NSRunningApplication, _ stop: StopFlag) async throws {
+        app.activate()
+        let end = Date().addingTimeInterval(1.5)
+        while Date() < end, front?.processIdentifier != app.processIdentifier { try await pause(0.02, stop) }
+    }
+    /// The window that shows it, after going to its tab if it is in one.
+    static func window(with v: Visit, in pid: pid_t, _ stop: StopFlag) async throws -> AXNode? {
+        let windows = AXNode.app(pid).nodes(kAXWindowsAttribute)
+        func shown(_ w: AXNode) -> Bool { shows(v, title: w.string(kAXTitleAttribute), address: w.string(kAXDocumentAttribute)) }
+        if let w = windows.first(where: shown) { return w }
+        // A tab says only its title, so what it shows is checked once it is open. Two tabs can have the same title.
+        var tried = 0
+        for w in windows {
+            for t in tabs(w) where tab(t.label, is: v) {
+                guard tried < 4 else { return nil }
+                let before = w.string(kAXDocumentAttribute); var other: Date?
+                tried += 1; t.press()
+                let end = Date().addingTimeInterval(0.8)
+                while Date() < end, other.map({ Date().timeIntervalSince($0) < 0.12 }) ?? true { // it went to a page, but another one with this title
+                    if stop.isSet { throw Stopped() }
+                    if shown(w) { return w }
+                    if other == nil, w.string(kAXDocumentAttribute) != before { other = Date() }
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+            }
+        }
+        return nil
+    }
+    static func shows(_ v: Visit, title: String, address: String) -> Bool {
+        let p = Place(app: v.app, window: title, address: address)
+        if v.address.isEmpty || address.isEmpty { return !v.title.isEmpty && Memory.title(title, app: v.app) == v.title }
+        return Memory.key(p) == Memory.key(v.place)
+    }
+    /// Browsers add what a tab is doing to its title, such as playing sound.
+    static func tab(_ label: String, is v: Visit) -> Bool {
+        let l = Memory.title(label, app: v.app).lowercased(), t = v.title.lowercased()
+        return min(l.count, t.count) >= 2 && (l.hasPrefix(t) || t.hasPrefix(l))
+    }
+    /// The tabs of a window, without looking into the page.
+    static func tabs(_ w: AXNode) -> [AXNode] {
+        var queue = [w], i = 0, out: [AXNode] = []
+        let end = Date().addingTimeInterval(0.4)
+        while i < queue.count, Date() < end {
+            let n = queue[i], role = n.role; i += 1
+            if role == "AXWebArea" { continue }
+            if role == "AXTab" || role == "AXRadioButton" && n.string(kAXSubroleAttribute) == "AXTabButton" { out.append(n); continue }
+            queue += n.nodes(kAXChildrenAttribute)
+        }
+        return out
     }
 
     /// Opens the menu and goes to the item, so the choice can be seen. An item that does not appear is chosen directly.

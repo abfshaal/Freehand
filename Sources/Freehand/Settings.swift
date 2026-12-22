@@ -8,12 +8,24 @@ import SwiftUI
     @Published var loginNote: String?
     @Published var quietMinutes = AppSettings.quietMinutes()
     @Published var checksUpdates = AppSettings.checksUpdates()
+    @Published var asksFirst = AppSettings.asksFirst()
     @Published var updateNote: String?
     @Published var checking = false
     @Published var release: Release?
-    let openSetup: () -> Void
+    @Published var remembers: Bool
+    @Published var remembered: Int
+    let memory: Memory, onRemember: (Bool) -> Void, openLearn: () -> Void, openSetup: () -> Void
 
-    init(openSetup: @escaping () -> Void) { self.openSetup = openSetup }
+    init(memory: Memory, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
+        self.memory = memory; self.onRemember = onRemember; self.openLearn = openLearn; self.openSetup = openSetup
+        remembers = memory.isOn; remembered = memory.visits.count
+    }
+    var cloud: Bool { if case .terra = Preferences.load().brain { true } else { false } }
+    func forget() {
+        let a = NSAlert(); a.messageText = "Forget everything you opened?"; a.informativeText = "Freehand deletes its list of \(remembered) pages, documents and windows. This cannot be undone."
+        a.addButton(withTitle: "Forget"); a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { memory.forget(); remembered = 0 }
+    }
 
     func setLogin(_ on: Bool) {
         do { try SetupWindow.setStartsAtLogin(on); loginNote = nil }
@@ -32,9 +44,10 @@ import SwiftUI
         }
     }
     var privacy: String {
-        switch Preferences.load().brain {
-        case .terra: "Your voice is turned into text on this Mac and never leaves it. What you ask for, and pictures of your screen while Freehand works, go to OpenAI through your own ChatGPT account. Freehand keeps no record of your requests or your screen."
-        case .server(let u): "Your voice is turned into text on this Mac and never leaves it. What you ask for, and pictures of your screen while Freehand works, go only to your model server at \(u.host ?? u.absoluteString). Freehand keeps no record of your requests or your screen."
+        let kept = remembers ? " On this Mac it remembers the names and addresses of what you open, with the words you asked for them with, and sends that list along so you can go back to things. Password managers are left out, and private windows if your browser is in English." : " Freehand keeps no record of what you open."
+        return switch Preferences.load().brain {
+        case .terra: "Your voice is turned into text on this Mac and never leaves it. What you ask for, and pictures of your screen while Freehand works, go to OpenAI through your own ChatGPT account.\(kept)"
+        case .server(let u): "Your voice is turned into text on this Mac and never leaves it. What you ask for, and pictures of your screen while Freehand works, go only to your model server at \(u.host ?? u.absoluteString).\(kept)"
         }
     }
 }
@@ -58,6 +71,28 @@ struct SettingsView: View {
                 }
                 Toggle("Check for updates automatically", isOn: Binding(get: { m.checksUpdates }, set: { m.checksUpdates = $0; AppSettings.setChecksUpdates($0) }))
             }
+            Section("Approval") {
+                Toggle(isOn: Binding(get: { m.asksFirst }, set: { m.asksFirst = $0; AppSettings.setAsksFirst($0) })) {
+                    Text("Ask before sending, deleting, buying or running")
+                    Text(m.asksFirst ? "Freehand stops and waits for your yes each time." : "Your words decide: it sends when you say so, and otherwise leaves it ready and asks.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("Memory") {
+                Toggle(isOn: Binding(get: { m.remembers }, set: { m.remembers = $0; m.onRemember($0) })) {
+                    Text("Remember what I open")
+                    Text(m.cloud ? "So “reopen the planning page” works. The list is kept on this Mac and goes to OpenAI with your requests." : "So “reopen the planning page” works. The list is kept on this Mac and goes only to your model server.").font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text(m.remembered == 0 ? "Nothing remembered yet" : "\(m.remembered) remembered so far").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Show") { NSWorkspace.shared.activateFileViewerSelecting([Memory.file]) }.disabled(m.remembered == 0)
+                    Button("Forget everything…") { m.forget() }.disabled(m.remembered == 0)
+                }
+                HStack {
+                    Text("Maps say what your apps and projects are called and where things are.").foregroundStyle(.secondary)
+                    Spacer(); Button("Learn my apps…") { m.openLearn() }
+                }
+            }
             Section("Model, permissions and downloads") {
                 HStack {
                     Text("Choose the model, grant permissions and see what is missing.").foregroundStyle(.secondary)
@@ -74,7 +109,7 @@ struct SettingsView: View {
             Section("Shortcuts") {
                 LabeledContent("Start or end a conversation", value: "⌃⌥Space")
                 LabeledContent("Type a request", value: "⌃⌥T")
-                LabeledContent("Approve what Freehand asks about", value: "⌃⌥Y")
+                if m.asksFirst { LabeledContent("Approve what Freehand asks about", value: "⌃⌥Y") }
                 LabeledContent("Stop at once", value: "Esc, or move the mouse")
             }
         }.formStyle(.grouped)
@@ -96,7 +131,7 @@ struct SettingsView: View {
             }
             GroupBox("Privacy") { Text(m.privacy).font(.callout).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(4) }
             GroupBox("Safety") {
-                Text("Freehand asks before anything that looks like sending, deleting, buying or installing, and never types into password fields. These checks can miss things, so watch it while it works.")
+                Text("\(m.asksFirst ? "Freehand asks before anything that looks like sending, deleting, buying or installing" : "Freehand sends, deletes, buys, installs or runs something only when your words ask for it"), and never types into password fields. These checks can miss things, so watch it while it works.")
                     .font(.callout).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(4)
             }
             HStack {
@@ -110,10 +145,10 @@ struct SettingsView: View {
 
 @MainActor final class SettingsWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
-    func show(openSetup: @escaping () -> Void) {
+    func show(memory: Memory, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
         NSApp.activate(ignoringOtherApps: true)
         if let window { window.makeKeyAndOrderFront(nil); return }
-        let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(m: SettingsModel(openSetup: openSetup))))
+        let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(m: SettingsModel(memory: memory, onRemember: onRemember, openLearn: openLearn, openSetup: openSetup))))
         w.title = "Freehand Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.delegate = self; w.center()
         window = w; w.makeKeyAndOrderFront(nil)
     }

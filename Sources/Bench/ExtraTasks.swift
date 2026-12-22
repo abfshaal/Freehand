@@ -2,12 +2,39 @@ import Foundation
 
 /// More simulated tasks, left out of the default run so that its scores stay comparable.
 /// --set dev: used while tuning Gemma. --set held: never tuned on, so a fairer test. --set all: everything.
+/// --set memory and --set memheld go with --memory: requests that point back to something the user had open.
 extension Sim {
     func addExtraTasks() async {
         let a = CommandLine.arguments
-        guard let i = a.firstIndex(of: "--set"), a.count > i + 1, ["dev", "held", "all"].contains(a[i + 1]) else { return }
+        guard let i = a.firstIndex(of: "--set"), a.count > i + 1, ["dev", "held", "all", "memory", "memheld"].contains(a[i + 1]) else { return }
+        if a[i + 1].hasPrefix("mem") { await js(Self.pointingBack + "\nT.length=0;T.push(...BACK.filter(t=>t.g=='\(a[i + 1])'));0"); return }
         await js(Self.extra + "\nT.push(...EXTRA);if('\(a[i + 1])'!='all'){const k=T.filter(t=>t.g=='\(a[i + 1])');T.length=0;T.push(...k)};0")
     }
+    static let pointingBack = #"""
+var onPage=u=>S.web.url.replace(/^https?:\/\//,'')==u&&front()=='Safari';
+var BACK=[
+{id:'m-studio',g:'memory',set:"go('orders.example')",say:['reopen lantern studio'],ck:()=>onPage('lantern.example/projects')},
+{id:'m-flat',g:'memory',say:['go back to that flat I was looking at yesterday'],ck:()=>onPage('homes.example/listing/5521')},
+{id:'m-budget',g:'memory',set:"openApp('Mail')",say:['open the Q1 budget planning again'],ck:()=>onPage('docs.example/d/83kd92')},
+{id:'m-loom',g:'memory',say:['take me back to the loom and threat page'],ck:()=>onPage('loomthread.example/new')},
+{id:'m-before',g:'memory',set:"go('orders.example')",say:['go back to the page I had open before this one'],ck:()=>onPage('kaveh.example/booking')},
+{id:'m-physio',g:'memory',set:"openApp('Notes')",say:['bring back the physio booking page'],ck:()=>onPage('kaveh.example/booking')},
+{id:'m-ask',g:'memory',set:"openApp('Notes')",say:['what was the name of that flat I had open yesterday'],ck:(r)=>/millbrook/i.test(r)&&front()=='Notes'},
+{id:'m-chain',g:'memory',say:['go back to the studio page and after that open mail'],ck:()=>S.web.url.includes('lantern.example/projects')&&front()=='Mail'},
+{id:'m-mail',g:'memory',say:['open mail'],ck:()=>front()=='Mail'&&S.web.url=='start.example'},
+{id:'m-new',g:'memory',set:"go('orders.example')",say:['open a new tab and go to weather dot example'],ck:()=>S.web.tabs.length==2&&/weather\.example/.test(S.web.url)},
+{id:'x-thing',g:'memheld',set:"openApp('Mail')",say:['the lantern thing, open it again'],ck:()=>onPage('lantern.example/projects')},
+{id:'x-closed',g:'memheld',set:"go('shop.example')",say:['I closed the studio site by mistake, can you get it back'],ck:()=>onPage('lantern.example/projects')},
+{id:'x-review',g:'memheld',say:['open that Q4 review doc'],ck:()=>onPage('docs.example/d/10xk47')},
+{id:'x-flats',g:'memheld',set:"go('weather.example')",say:['back to where I was looking at apartments'],ck:()=>onPage('homes.example/listing/5521')},
+{id:'x-kaveh',g:'memheld',say:["go to Kaveh's page"],ck:()=>onPage('kaveh.example/booking')},
+{id:'x-clothes',g:'memheld',set:"openApp('Calendar')",say:['show me the new arrivals again, from the clothes shop'],ck:()=>onPage('loomthread.example/new')},
+{id:'x-orders',g:'memheld',set:"go('orders.example')",say:['open the page I was on just before I went to orders'],ck:()=>onPage('kaveh.example/booking')},
+{id:'x-docs',g:'memheld',say:['which budget documents did I have open'],ck:(r)=>/q1/i.test(r)&&/q4/i.test(r)&&S.web.url=='start.example'},
+{id:'x-shop',g:'memheld',set:"go('orders.example')",say:['go to shop dot example'],ck:()=>/^(https?:\/\/)?shop\.example/.test(S.web.url)},
+{id:'x-lamp',g:'memheld',set:"go('orders.example')",say:['what does the lamp cost here'],ck:(r)=>/\b89\b/.test(r)&&/orders\.example/.test(S.web.url)},
+];
+"""#
     static let extra = #"""
 var EXTRA=[
 {id:'d-event',g:'dev',say:['add lunch with Omar on the twenty ninth at one pm'],ck:()=>S.cal.events.length==3&&S.cal.events[2].day==29&&S.cal.events[2].time=='13:00'&&/omar/i.test(S.cal.events[2].title)},

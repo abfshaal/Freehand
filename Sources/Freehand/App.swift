@@ -19,6 +19,10 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     var phraseBegan = Date.distantPast, question: (text: String, shown: Date)?
     var said = "", asked = false, tokens = (all: 0, fresh: 0, calls: 0), session = 0, tokenItem: NSMenuItem?
     let setup = SetupWindow(), settings = SettingsWindow()
+    let memory = Memory(on: AppSettings.remembers(Preferences.load().brain))
+    lazy var watcher = Watcher(desktop: desktop, memory: memory)
+    lazy var learn = LearnWindow(model: LearnModel(mac: MacLearn(desktop: desktop), memory: memory))
+    var learnItem: NSMenuItem?
     var updateItem: NSMenuItem?, update: Release?
 
     init(oneShot: String?) { self.oneShot = oneShot }
@@ -26,9 +30,10 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     func applicationDidFinishLaunching(_ n: Notification) {
         let screen = desktop.screen
         switch Preferences.load().brain { // chosen in the setup window; FREEHAND_LOCAL_URL and FREEHAND_MODEL still override
-        case .server(let local): agent = Agent(desktop: desktop, ui: Bridge(app: self), maps: Maps()) { LocalClient(url: local) { screen.map.image } }
-        case .terra(let model, let effort): agent = Agent(desktop: desktop, ui: Bridge(app: self), model: model, effort: effort)
+        case .server(let local): agent = Agent(desktop: desktop, ui: Bridge(app: self), maps: Maps(), memory: memory, approval: .setting) { LocalClient(url: local) { screen.map.image } }
+        case .terra(let model, let effort): agent = Agent(desktop: desktop, ui: Bridge(app: self), model: model, effort: effort, maps: Maps(), memory: memory, shares: memory.isOn, approval: .setting)
         }
+        desktop.memory = memory
         desktop.onHighlight = { r, t in DispatchQueue.main.async { self.overlay.highlight(r, t) } }
         desktop.onSay = { t in DispatchQueue.main.async { self.overlay.write(t) } }
         desktop.onPoint = { p, label, time, click in DispatchQueue.main.async { self.overlay.point(p, label, time, click: click) } }
@@ -69,7 +74,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         let key = HotKeys.shared.add(kVK_Space) { if $0 { self.toggleLive() } }
         let type = HotKeys.shared.add(kVK_ANSI_T) { if $0 { self.typeRequest() } }
         _ = HotKeys.shared.add(kVK_ANSI_Y) { if $0, self.overlay.isConfirming { self.overlay.answer(true) } }
-        buildMenu(); checkForUpdate()
+        buildMenu(); checkForUpdate(); watcher.start()
         if !key || !type { overlay.show(.error, "A shortcut is taken by another app", "Use the menu bar icon instead", hideAfter: 8) }
         Task {
             do { try await agent.warmUp() } catch { overlay.show(.error, "The model is not ready", error.localizedDescription, hideAfter: 10) }
@@ -83,10 +88,26 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             } catch { overlay.show(.error, "Speech model failed to load", error.localizedDescription, hideAfter: 10) }
         } }
     }
-    func applicationWillTerminate(_ n: Notification) { let a = agent!; listener.stop(); ollama.terminate(); Task.detached { await a.shutdown() }; usleep(100_000) }
+    func applicationWillTerminate(_ n: Notification) { let a = agent!; learn.model.stop(); listener.stop(); ollama.terminate(); Task.detached { await a.shutdown() }; usleep(100_000) }
 
     @objc func openSetup() { setup.show(gate: gate, ollama: ollama, transcriber: transcriber) }
-    @objc func openSettings() { settings.show { [weak self] in self?.openSetup() } }
+    @objc func openSettings() { settings.show(memory: memory, onRemember: { [weak self] on in self?.remember(on) }, openLearn: { [weak self] in self?.openLearn() }) { [weak self] in self?.openSetup() } }
+    func remember(_ on: Bool) { AppSettings.setRemembers(on, Preferences.load().brain); memory.isOn = on; Task { await agent.share(on) } }
+    @objc func openLearn() {
+        learn.model.openSetup = { [weak self] in self?.openSetup() }
+        learn.model.onChange = { [weak self] in self?.learning() }
+        learn.show()
+    }
+    /// The menu bar shows how far it is, also when the window is closed.
+    func learning() {
+        let m = learn.model
+        item?.length = m.isRunning ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        item?.button?.imagePosition = m.isRunning ? .imageLeading : .imageOnly; item?.button?.title = m.short.map { " \($0)" } ?? ""
+        learnItem?.title = m.isRunning ? "Learning your apps: \(m.now)" : "Learn my apps…"
+        if case .terra = Preferences.load().brain, m.isRunning, !memory.isOn { remember(true) } // the window said so before Start
+        if case .done = m.phase, !learn.isOpen { overlay.show(.done, "Freehand knows your Mac better now", "Open “Learn my apps…” in the menu to see what it wrote", hideAfter: 6) }
+        if case .failed(let why) = m.phase, !learn.isOpen { overlay.show(.error, "Learning your apps did not finish", why, hideAfter: 8) }
+    }
     @objc func openUpdate() { NSWorkspace.shared.open(update?.page ?? Updates.releases) }
     /// At most once a day, and only when the user leaves it on in Settings.
     func checkForUpdate() {
@@ -107,6 +128,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         func add(_ t: String, _ s: Selector?) { let x = NSMenuItem(title: t, action: s, keyEquivalent: ""); x.target = self; m.addItem(x) }
         add("Start / end conversation  ⌃⌥Space", #selector(toggleLive)); add("Type a request  ⌃⌥T", #selector(typeRequest)); add("Stop  Esc", #selector(stopAction))
         add("New conversation", #selector(newConversation)); m.addItem(.separator())
+        add("Learn my apps…", #selector(openLearn)); learnItem = m.items.last; m.addItem(.separator())
         add("No Terra tokens used yet", nil); tokenItem = m.items.last
         if case .server = Preferences.load().brain { tokenItem?.isHidden = true } // only means something for the cloud model
         m.addItem(.separator())
@@ -183,7 +205,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             lastUseful = Date(); asked = false; log("change")
             begin(Agent.changeRequest(words, draft: draft), shown: words, drafting: draft)
         case .more(let s, let dictation):
-            lastUseful = Date(); pieces += 1; log("more\(dictation ? " dictation" : "")")
+            lastUseful = Date(); log("more\(dictation ? " dictation" : "")")
             if overlay.isConfirming { tooEarly = true; overlay.answer(false) } // asked too soon: there is more to add first
             begin(s + (dictation ? "\n(The user went on after a pause. Most likely this is more of the text they are dictating: type it word for word after what you typed, in the same place, with a space between. Do not retype anything. If sending was part of the request, send once the text is complete. If this is clearly a new command, do that instead; if it is clearly meant for someone else, ignore it.)"
                                   : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
@@ -212,6 +234,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     }
     func begin(_ text: String, shown: String? = nil, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) {
         guard ready() else { return }
+        pieces += 1
         if overlay.isConfirming { Task { await agent.submit(text, drafting: drafting) }; return } // passed on; approving takes a clear yes (Gate.reply), ⌃⌥Y or the button
         if !busy { overlay.clearNote(); tokens = (0, 0, 0); t0 = Date(); doing = "thinking" }
         request = shown ?? text; busy = true
@@ -256,13 +279,20 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         while live, Date() < limit, !agent.stopFlag.isSet, talking || Date().timeIntervalSince(lastSpeech) < 0.6 { try? await Task.sleep(for: .milliseconds(50)) }
         await talk.finish()
     }
+    /// Whether the user is done talking and added nothing: what they say next may change what should be sent.
+    func finished() async -> Bool {
+        guard live else { return true }
+        let before = pieces, limit = Date().addingTimeInterval(45) // a television must not hold it up for ever
+        while live, Date() < limit, !agent.stopFlag.isSet, talking || Date().timeIntervalSince(lastSpeech) < 2 { try? await Task.sleep(for: .milliseconds(50)) }
+        if agent.stopFlag.isSet { return false }
+        await talk.finish() // the last words may still be on their way from sound to text
+        if pieces != before { log("not yet: still talking"); return false }
+        return true
+    }
     func confirm(_ reason: String) async -> Bool? {
-        if live { // never interrupt someone mid-sentence with a question
-            let before = pieces, limit = Date().addingTimeInterval(45) // a television must not hold it up for ever
-            while live, Date() < limit, !agent.stopFlag.isSet, talking || Date().timeIntervalSince(lastSpeech) < 2 { try? await Task.sleep(for: .milliseconds(50)) }
-            if agent.stopFlag.isSet { return false }
-            if pieces != before { log("not asked yet: still talking"); return nil }
-        }
+        let done = await finished() // never interrupt someone mid-sentence with a question
+        if agent.stopFlag.isSet { return false }
+        if !done { return nil }
         tooEarly = false
         log("confirm\(oneShot == nil ? "" : ": \(reason)")") // the system log must not hold what is on the screen
         if ProcessInfo.processInfo.environment["FREEHAND_AUTO_DENY"] != nil { return false }
@@ -280,5 +310,6 @@ struct Bridge: AgentUI, @unchecked Sendable {
     let app: App
     func show(_ event: AgentEvent) { DispatchQueue.main.async { app.handle(event) } }
     func confirm(_ reason: String) async -> Bool? { await app.confirm(reason) }
+    func finished() async -> Bool { await app.finished() }
     func settled() async { await app.settled() }
 }

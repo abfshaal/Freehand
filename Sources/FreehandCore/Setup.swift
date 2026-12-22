@@ -53,8 +53,19 @@ public enum AppSettings {
     /// Minutes without a request before the microphone turns itself off.
     public static func quietMinutes(_ d: UserDefaults = .standard) -> Int { let v = d.integer(forKey: "quietMinutes"); return v > 0 ? v : 10 }
     public static func setQuietMinutes(_ m: Int, _ d: UserDefaults = .standard) { d.set(m, forKey: "quietMinutes") }
+    /// Whether Freehand stops for a yes before it sends, deletes, buys or runs something. Off: the user's own words decide. FREEHAND_ASK=1 or 0 sets it for one launch.
+    public static func asksFirst(_ d: UserDefaults = .standard, env: [String: String] = ProcessInfo.processInfo.environment) -> Bool { env["FREEHAND_ASK"].map { $0 == "1" } ?? d.bool(forKey: "askFirst") }
+    public static func setAsksFirst(_ on: Bool, _ d: UserDefaults = .standard) { d.set(on, forKey: "askFirst") }
     public static func checksUpdates(_ d: UserDefaults = .standard) -> Bool { d.object(forKey: "checkUpdates") as? Bool ?? true }
     public static func setChecksUpdates(_ on: Bool, _ d: UserDefaults = .standard) { d.set(on, forKey: "checkUpdates") }
+    /// Whether Freehand remembers what the user opens. With a server of their own it does unless they say no; the list would go to a cloud model with every request, so there it waits for a yes.
+    public static func remembers(_ brain: Brain, _ d: UserDefaults = .standard) -> Bool {
+        if case .server = brain { return d.object(forKey: "remember") as? Bool ?? true }
+        return d.bool(forKey: "rememberInCloud")
+    }
+    public static func setRemembers(_ on: Bool, _ brain: Brain, _ d: UserDefaults = .standard) {
+        if case .server = brain { d.set(on, forKey: "remember") } else { d.set(on, forKey: "rememberInCloud") }
+    }
 }
 
 /// A published release of Freehand, from GitHub's "latest release" reply.

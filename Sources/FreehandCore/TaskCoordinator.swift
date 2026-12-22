@@ -50,6 +50,7 @@ struct TaskCoordinator {
 
     enum Route {
         case native, accessibility(String), vision
+        var isDirect: Bool { if case .vision = self { false } else { true } }
 
         func change(for action: Action, on desktop: Desktop) async -> String? {
             switch self {
@@ -79,7 +80,7 @@ struct TaskCoordinator {
         if let onlyApp, Self.inputs.contains(a.kind) ? context.appName != onlyApp : ![.wait, .say, .highlight].contains(a.kind) {
             return .block("test run is limited to \(onlyApp), but this would hit \(context.appName)")
         }
-        // A draft is one line of text. Return is let through to the usual check, which asks the user before anything is sent.
+        // A draft is one line of text. Return is let through to the usual check: it is sent only if the user asks for that.
         let keys = a.kind == .key ? a.keys?.lowercased() ?? "" : ""
         // A click is let through only when it lands on a text input: that focuses the place the draft goes.
         let field = a.kind == .click && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(context.targetRole)
@@ -89,7 +90,7 @@ struct TaskCoordinator {
             }
         }
         let verdict = Safety.assess(a, context)
-        if drafting, ["return", "enter"].contains(keys), verdict == .allow { return .confirm("Send the prompt?") } // a draft is never sent without a yes
+        if drafting, ["return", "enter"].contains(keys), verdict == .allow { return .confirm("Send the prompt?") } // a draft is never sent unless the user wants it sent
         return verdict
     }
 }

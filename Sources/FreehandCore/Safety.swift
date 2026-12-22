@@ -15,7 +15,7 @@ public enum Verdict: Equatable, Sendable { case allow, confirm(String), block(St
 
 /// Local rules. They run on the Mac and do not depend on the model being honest or right.
 public enum Safety {
-    static let secretApps: Set<String> = [
+    public static let secretApps: Set<String> = [
         "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password", "com.agilebits.onepassword7",
         "com.bitwarden.desktop", "com.dashlane.dashlanephonefinal", "com.lastpass.lastpassmacdesktop",
     ]
@@ -75,6 +75,8 @@ public enum Safety {
             if let scheme, !["http", "https"].contains(scheme) { return .confirm("Open this \(scheme) link?\n\(a.text!.prefix(200))") }
         case .openPath:
             if riskyScripts.contains((a.text! as NSString).pathExtension.lowercased()) { return .confirm("Open \(a.text!)? It can run code") }
+        case .reopen: // the label is what the id stands for
+            if riskyScripts.contains((c.targetLabel as NSString).pathExtension.lowercased()) { return .confirm("Open \(c.targetLabel)? It can run code") }
         default: break
         }
         return .allow

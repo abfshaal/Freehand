@@ -36,18 +36,19 @@ final class FakeUI: AgentUI, @unchecked Sendable {
     func show(_ event: AgentEvent) {}
     var onConfirm: (() async -> Void)?
     func confirm(_ reason: String) async -> Bool? { asked.append(reason); await onConfirm?(); return answer }
+    func finished() async -> Bool { answer != nil }
 }
 
 /// Answers every request at once, reporting a conversation of the given size.
 final class FakeBackend: Backend, @unchecked Sendable {
     var onNotification: ((String, [String: Any]) -> Void)?, onToolCall: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)?, onExit: ((String) -> Void)?
     var hold = false, primes = false
-    var size = 0, threads = 0, turns: [(thread: String, text: String)] = []
+    var size = 0, threads = 0, turns: [(thread: String, text: String)] = [], offered = ""
     func start(cwd: URL) async throws {}
     func terminate() {}
     func request(_ method: String, _ p: [String: Any]) async throws -> [String: Any] {
         switch method {
-        case "thread/start": threads += 1; return ["thread": ["id": "t\(threads)"]]
+        case "thread/start": threads += 1; offered = String(describing: p["dynamicTools"] ?? ""); return ["thread": ["id": "t\(threads)"]]
         case "turn/start":
             let t = p["threadId"] as! String, id = "u\(turns.count)"
             turns.append((t, (p["input"] as! [[String: Any]])[0]["text"] as! String))

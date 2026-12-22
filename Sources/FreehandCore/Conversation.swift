@@ -82,6 +82,11 @@ public final class Conversation: @unchecked Sendable {
                 carry.clear(); drafting = false; if yes { dictating = false }
                 return await emit(.answer(yes))
             }
+            // Freehand asked something ("Ready. Should I send it?"), so a yes or no answers that and is never typed as more of the text.
+            if !cut, !wasGlued, goesOn, s.doing == nil, s.said?.trimmingCharacters(in: .whitespaces).hasSuffix("?") == true, Intent.isYes(text) || Gate.reply(text) == false {
+                carry.clear(); drafting = false; dictating = false
+                return await emit(.request(text, whole: text, first: true, more: false))
+            }
             if !goesOn { drafting = false }
             if goesOn {
                 switch Gate.rule(text, working: s.doing != nil, asked: false) {

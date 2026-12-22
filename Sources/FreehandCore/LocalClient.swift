@@ -73,8 +73,8 @@ public final class LocalClient: Backend, @unchecked Sendable {
         switch method {
         case "thread/start":
             let id = UUID().uuidString
-            let sessions = String(describing: p["dynamicTools"] ?? "").contains("session{")
-            let specs = (profile.help.zoom ? Self.withTarget(Self.flatTools(pixels: profile.pixels, sessions: sessions)) : Self.flatTools(pixels: profile.pixels, sessions: sessions)) + (p["dynamicTools"] as? [JSON] ?? []).filter { $0["name"] as? String != "act" }.map { t -> JSON in
+            let offered = String(describing: p["dynamicTools"] ?? ""), flat = Self.flatTools(pixels: profile.pixels, sessions: offered.contains("session{"), memory: offered.contains("reopen{"), quotes: offered.contains(Tools.askedField))
+            let specs = (profile.help.zoom ? Self.withTarget(flat) : flat) + (p["dynamicTools"] as? [JSON] ?? []).filter { $0["name"] as? String != "act" }.map { t -> JSON in
                 ["type": "function", "function": ["name": t["name"]!, "description": t["description"]!, "parameters": t["inputSchema"]!] as JSON]
             }
             let answer: JSON = ["type": "function", "function": ["name": "answer", "description": "Finish the task, or reply to the user, in one short sentence.",
@@ -115,9 +115,10 @@ public final class LocalClient: Backend, @unchecked Sendable {
     }
 
     /// One simple tool per action; the nested batch format Terra uses makes small models write invalid JSON.
-    static func flatTools(pixels: Bool = false, sessions: Bool = false) -> [JSON] {
+    static func flatTools(pixels: Bool = false, sessions: Bool = false, memory: Bool = false, quotes: Bool = false) -> [JSON] {
         func t(_ name: String, _ desc: String, _ req: [String: String], _ opt: [String: String] = [:], risk: Bool = true) -> JSON {
             var props: JSON = !risk ? [:] : ["risk": ["type": "string", "description": "Only if this sends, posts, buys, deletes or changes an account: say which"]]
+            if risk, quotes { props["asked"] = ["type": "string", "description": Tools.askedField] }
             for (k, v) in req.merging(opt, uniquingKeysWith: { a, _ in a }) {
                 props[k] = v == "coord" ? (pixels ? ["type": "integer", "minimum": 0] : ["type": "integer", "minimum": 0, "maximum": 1000]) as JSON : v == "list" ? ["type": "array", "items": ["type": "string"]] as JSON : ["type": v] as JSON
             }
@@ -146,6 +147,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
             t("say", "Tell the user something while you keep working", ["text": "string"]),
             t("wait", "Wait some seconds", ["value": "number"]),
         ] + (sessions ? [t("session", "Show one of the user's terminal sessions, by its name in the list of sessions, and type text there if given. Use this instead of looking for a session on screen", ["element": "string"], ["text": "string"])] : [])
+          + (memory ? [t("reopen", "Go back to something in the list of what the user had open before, by its id there, such as m12. Goes to its open tab or window, or opens it again if it was closed. Works from any app: do not open the app or look for the tab first", ["element": "string"], risk: false)] : [])
     }
     /// llama.cpp sometimes hands back Inkling's tool call as plain text: name<|content_invoke_tool_json|>{"name":…,"args":{…}}
     static func leaked(_ s: String) -> (JSON, String)? {

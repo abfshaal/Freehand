@@ -52,10 +52,12 @@ public protocol AgentUI: Sendable {
     func show(_ event: AgentEvent)
     /// nil: the user is still talking, so it is too early to ask.
     func confirm(_ reason: String) async -> Bool?
+    /// Before something consequential is done without a question. false: the user is still talking, so what they want may change.
+    func finished() async -> Bool
     /// Returns once the user is not in the middle of a sentence and what they said has been passed on.
     func settled() async
 }
-extension AgentUI { public func settled() async {} }
+extension AgentUI { public func settled() async {}; public func finished() async -> Bool { true } }
 
 public enum AgentEvent: Equatable, Sendable { case thinking, acting(String), message(String), done(String), stopped, failed(String), trace(String), tokens(input: Int, cached: Int, output: Int) }
 
@@ -95,19 +97,30 @@ public actor Agent {
     private var wasQuick = false, runningDirect = false
     private var untold = 0           // requests finished without the model, which it has not heard about yet
     private var priming = false
-    private let maps: Maps?
+    private let maps: Maps?, memory: Memory?
+    private var shares: Bool
+    private let approval: Approval
+    private var asks = true // what the model was told when this conversation began
+    private var held: (kind: String, after: Int, old: Bool)? // a step the user had not asked for. A yes said after it allows it, in this task or the next
+    private var told: Set<String> = [] // what this conversation has heard from the memory
+    private var cameFrom = Place()     // where the user was when the request began
+    private var wordsLead = false      // the request is a request, not text to type
+    /// Maps and memory describe the user's own setup. They go to a server the user runs, and to a cloud model only if the user said so.
+    private var personal: Bool { codex?.primes == true || shares }
     private var mapped: Set<String> = [] // the maps this conversation already has
     private var stale: String? // a turn that ended before its ending was announced
     public nonisolated let stopFlag = StopFlag()
 
-    public init(desktop: Desktop, ui: AgentUI, model: String = "gpt-6.1-terra", effort: String = "low", limit: Int? = nil, maps: Maps? = nil, backend: @escaping @Sendable () -> Backend = { CodexClient() }) {
+    public init(desktop: Desktop, ui: AgentUI, model: String = "gpt-6.1-terra", effort: String = "low", limit: Int? = nil, maps: Maps? = nil, memory: Memory? = nil, shares: Bool = false, approval: Approval = .ask, backend: @escaping @Sendable () -> Backend = { CodexClient() }) {
         makeBackend = backend
-        self.maps = maps
+        self.maps = maps; self.memory = memory; self.shares = shares; self.approval = approval
         fixedLimit = limit ?? ProcessInfo.processInfo.environment["FREEHAND_CONTEXT"].flatMap(Int.init)
         self.desktop = desktop; self.ui = ui; self.model = model; self.effort = effort
     }
 
     public var isWorking: Bool { working }
+    /// The user changed whether the model may know their setup. The next request starts a conversation in which that is so.
+    public func share(_ on: Bool) { shares = on; if !working { threadID = nil } }
 
     /// Start Codex and open a conversation ahead of the first request; a warm start is about 3 s faster.
     public func warmUp() async throws {
@@ -136,13 +149,14 @@ public actor Agent {
         }
         if threadID == nil {
             let sessions = await desktop.scene()?.sessions.isEmpty == false
+            asks = approval.asks
             let r = try await codex!.request("thread/start", [
                 "model": model, "serviceTier": "priority", "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never",
-                "environments": [Any](), "baseInstructions": Tools.instructions, "dynamicTools": Tools.specs(sessions: sessions),
+                "environments": [Any](), "baseInstructions": Tools.instructions(asks: asks), "dynamicTools": Tools.specs(sessions: sessions, memory: personal && memory?.isOn == true, quotes: !asks),
             ])
             threadID = (r["thread"] as? [String: Any])?["id"] as? String
             if threadID == nil { throw CodexError(message: "codex did not open a conversation") }
-            context = 0; unread = true; mapped = []
+            context = 0; unread = true; mapped = []; told = []
             if codex!.primes, let id = threadID { Task { [codex] in _ = try? await codex?.request("turn/prime", ["threadId": id]) } } // reads the instructions once, ahead of the first request
         }
     }
@@ -185,6 +199,9 @@ public actor Agent {
             stopFlag.clear(); ui.show(.thinking)
             freshen()
             lastUse = Date(); task = Past(said: [text])
+            held = held.flatMap { $0.old ? nil : ($0.kind, 0, true) }
+            wordsLead = !drafting && !dictation
+            if memory?.isOn == true { cameFrom = await desktop.place() }
             // "Go to freefall" may already be done when "session and type …" follows. Going there again does no harm, so take the sentence as one.
             if !drafting, await quick(wasQuick ? whole ?? text : text, dictation: dictation) { wasQuick = true; return await drain() }
             if stopFlag.isSet { return }
@@ -197,7 +214,8 @@ public actor Agent {
             let notes = Past.digest(unread ? past : past.suffix(untold))
             // The model must see the exact frame used for target validation.
             let image = try await shot
-            let map = await newMaps()
+            var map = await newMaps()
+            if let had = personal ? memory?.note(front: cameFrom, told: &told) : nil, !had.isEmpty { map += (map.isEmpty ? "" : "\n\n") + had }
             let input = [Self.text("\(notes)\(text)\n\n[\(await now)]" + (map.isEmpty ? "" : "\n\n" + map)), ["type": "image", "url": Self.dataURL(image)]]
             if stopFlag.isSet { working = false; return }
             let r = try await codex!.request("turn/start", ["threadId": threadID!, "effort": effort, "input": input])
@@ -219,6 +237,7 @@ public actor Agent {
     /// After a long break, or once the conversation is long, the next request starts a new one. The notes on what was done come along.
     private func freshen() {
         if Date().timeIntervalSince(lastUse) > 600, lastUse != .distantPast { threadID = nil; typedInto = nil; lastUse = Date() }
+        if asks != approval.asks { threadID = nil } // the user changed it, and the model has to know
         compact()
     }
 
@@ -250,6 +269,7 @@ public actor Agent {
         ui.show(.trace("quick: \(log)"))
         typedInto = ok && !plan.reply.hasPrefix("Sent") ? (typed ? plan.session : typedInto == plan.session ? typedInto : nil) : nil
         let end = ok ? plan.reply : LocalClient.problem(log) ?? "Not done"
+        if ok { remember() }
         working = false; lastUse = Date(); untold += 1; endTask(end); ui.show(.done(end))
         return true
     }
@@ -260,6 +280,16 @@ public actor Agent {
         guard context > limit, let old = threadID else { return }
         threadID = nil; context = 0
         if let codex { Task { _ = try? await codex.request("thread/unsubscribe", ["threadId": old]) } } // lets Codex free it; local models have nothing to free
+    }
+    /// Where a request led is kept with the user's words for it. A page needs a moment to say its name.
+    private func remember() {
+        guard let memory, memory.isOn, wordsLead, let words = task?.said.first?.prefix(while: { !$0.isNewline }), !words.isEmpty else { return }
+        let from = Memory.key(cameFrom)
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            let p = await desktop.place()
+            if !working, Memory.key(p) != from { memory.saw(p, said: String(words)) }
+        }
     }
     private func endTask(_ reply: String) {
         guard var t = task else { return }
@@ -314,7 +344,7 @@ public actor Agent {
                 endTask("(This failed before it was finished)")
                 ui.show(.failed((turn["error"] as? [String: Any])?["message"] as? String ?? "The model request failed"))
             } else {
-                endTask(reply)
+                remember(); endTask(reply)
                 if !queued.isEmpty, !stopFlag.isSet { return await drain() }
                 ui.show(.done(reply))
             }
@@ -367,9 +397,9 @@ public actor Agent {
         } catch { return Self.result("\(error)", ok: false) }
     }
 
-    /// The maps for what is in front that this conversation has not been given yet. Only for a server the user runs: they describe the user's own setup.
+    /// The maps for what is in front that this conversation has not been given yet.
     private func newMaps() async -> String {
-        guard let maps, codex?.primes == true else { return "" }
+        guard let maps, personal else { return "" }
         let new = maps.maps(for: await desktop.place()).filter { mapped.insert($0.text).inserted }
         if !new.isEmpty { ui.show(.trace("maps: \(new.map(\.name).joined(separator: ", "))")) }
         return Maps.note(new)
@@ -392,11 +422,23 @@ public actor Agent {
             switch coordinator.assess(a, ctx) {
             case .allow: break
             case .block(let why): return ((log + ["\(i + 1). BLOCKED: \(why). Remaining actions skipped."]).joined(separator: "\n"), false)
+            case .confirm(let why) where !approval.asks:
+                let done = await ui.finished()
+                if stopFlag.isSet { return (log.joined(separator: "\n"), false) }
+                guard done, !cancelled.isSet else { return ((log + ["\(i + 1). \(Self.stillTalking)"]).joined(separator: "\n"), false) }
+                // The quick path is worked out from the user's words alone, so there the step is what they said.
+                guard route.isDirect || wants(why, a) else {
+                    held = (Intent.kind(why), task?.said.count ?? 0, false); task?.did.append("not done, because the user had not asked for it: \(why)")
+                    return ((log + ["\(i + 1). NOT ASKED FOR: \(why) The user's words do not plainly ask for this. If they do, do this step again with asked set to the user's exact words that ask for it. If not, leave everything ready, do not look for another route, and end with a short question, such as: Ready. Should I send it?"]).joined(separator: "\n"), false)
+                }
+                guard await desktop.context(for: a) == ctx else {
+                    return ((log + ["\(i + 1). NOT RUN: the target changed. Review the new screenshot."]).joined(separator: "\n"), false)
+                }
             case .confirm(let why):
                 if coordinator.declined { return ((log + ["\(i + 1). The user already declined in this task. Stop and report."]).joined(separator: "\n"), false) }
                 let yes = await ui.confirm(why)
                 if stopFlag.isSet { return (log.joined(separator: "\n"), false) }
-                guard let yes else { return ((log + ["\(i + 1). NOT RUN: the user is still talking. Their new words are in this conversation. Deal with those first, then do this step if it is still wanted."]).joined(separator: "\n"), false) }
+                guard let yes else { return ((log + ["\(i + 1). \(Self.stillTalking)"]).joined(separator: "\n"), false) }
                 if !yes { coordinator.declined = true; task?.did.append("the user DECLINED: \(why)"); return ((log + ["\(i + 1). The user DECLINED: \(why). Stop and report."]).joined(separator: "\n"), false) }
                 guard await desktop.context(for: a) == ctx else {
                     return ((log + ["\(i + 1). NOT RUN: target changed during approval. Review the new screenshot."]).joined(separator: "\n"), false)
@@ -411,7 +453,7 @@ public actor Agent {
             guard !cancelled.isSet else {
                 return ((log + ["NOT RUN: task interrupted. Replan from the latest request."]).joined(separator: "\n"), false)
             }
-            ui.show(.acting(a.summary))
+            ui.show(.acting(a.kind == .reopen && !ctx.targetLabel.isEmpty ? "going back to \(ctx.targetLabel)" : a.summary))
             do {
                 log.append("\(i + 1). \(a.kind.rawValue): \(try await desktop.perform(a, stop: cancelled))\(Self.target(a, ctx))")
                 if let s = Self.note(a, ctx) { task?.did.append(s) }
@@ -429,6 +471,14 @@ public actor Agent {
             catch { return ((log + ["\(i + 1). \(a.kind.rawValue) FAILED: \(error). Remaining actions skipped."]).joined(separator: "\n"), false) }
         }
         return (log.joined(separator: "\n"), true)
+    }
+
+    private static let stillTalking = "NOT RUN: the user is still talking. Their new words are in this conversation. Deal with those first, then do this step if it is still wanted."
+    /// Whether the user asked for a consequential step: in their own words, or with a yes after it was held back.
+    private func wants(_ why: String, _ a: Action) -> Bool {
+        let said = task?.said ?? []
+        if let held, held.kind == Intent.kind(why), let last = said.dropFirst(held.after).last, Intent.isYes(last) { return true }
+        return Intent.asked(said, for: why, quote: a.asked, quoteOnly: coordinator.drafting)
     }
 
     /// What the action really hit, so the model can notice a miss.
@@ -451,6 +501,7 @@ public actor Agent {
         case .applescript: return "ran an AppleScript"
         case .session: return a.text.map { "typed \"\(Past.clip($0, 400))\" in the terminal session \(a.element!)" } ?? "showed the terminal session \(a.element!)"
         case .clipboardSet: return "copied \"\(Past.clip(a.text!, 100))\""
+        case .reopen: return "went back to\(on)"
         case .menu, .openApp, .openURL, .openPath, .window, .media, .setVolume: return a.summary
         case .wait, .move, .scroll, .highlight, .clipboardGet: return nil
         }

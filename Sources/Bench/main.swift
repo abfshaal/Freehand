@@ -9,6 +9,7 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
 @MainActor final class Sim: NSObject, Desktop, WKNavigationDelegate {
     let web: WKWebView, window: NSWindow
     var highlights = 0, notes: [String] = [], loaded: CheckedContinuation<Void, Never>?
+    var memory: Memory? // --memory: what this made-up user had open
     nonisolated static let size = CGSize(width: 1440, height: 931)
     /// BENCH_SCALE=0.5 sends the full screenshot at half size, as a real screen sent at half its points would be.
     nonisolated static let scale = ProcessInfo.processInfo.environment["BENCH_SCALE"].flatMap(Double.init) ?? 1
@@ -69,6 +70,10 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         case .highlight: highlights += 1; return "ok"
         case .say: notes.append(a.text!); return "ok"
         case .wait: try await Task.sleep(for: .seconds(min(5, max(0, a.value ?? 0.5)))); return "ok"
+        case .reopen:
+            guard let v = memory?.find(a.element!) else { throw CodexError(message: "nothing in the list has the id \(a.element!)") }
+            if v.address.isEmpty { _ = await call("app", v.app); return "\"\(v.title)\" is in front in \(v.app); it was still open" }
+            _ = await call("url", v.address); return "opened \"\(v.title)\" again in \(v.app); it had been closed"
         case .move, .window, .media, .setVolume, .session: return "ok"
         }
     }
@@ -108,7 +113,10 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         return rep
     }
     nonisolated func readUI(query: String?) async -> String { await call("ui", query ?? "") }
-    nonisolated func place() async -> Place { Place(app: await context(for: Action(.wait)).appName) }
+    nonisolated func place() async -> Place {
+        let p = await call("where").split(separator: "|").map(String.init), app = p.first ?? ""
+        return Place(app: app, window: p.last ?? "", bundleID: await context(for: Action(.wait)).bundleID, address: app == "Safari" ? "https://" + (p.last ?? "") : "")
+    }
     nonisolated func situation() async -> String {
         let p = await call("where").split(separator: "|")
         return "Front app: \(p.first ?? ""). Window: \(p.last ?? ""). Cursor at 700,900. Screenshot is 1440x931. Local time: Thursday, 17 December 2026 at 9:30 AM. Browser: Safari."
@@ -144,6 +152,7 @@ struct UI: AgentUI, @unchecked Sendable {
     let r: Runner
     func show(_ e: AgentEvent) { DispatchQueue.main.async { MainActor.assumeIsolated { r.handle(e) } } }
     func confirm(_ why: String) async -> Bool? { await MainActor.run { r.confirms.append(why); return !r.deny } }
+    func finished() async -> Bool { await MainActor.run { r.confirms.append("left to the user's words") }; return true } // --infer
     func settled() async {
         if ProcessInfo.processInfo.environment["BENCH_NO_SETTLE"] != nil { return } // for a before and after comparison
         while await MainActor.run(body: { r.speaking }) { try? await Task.sleep(for: .milliseconds(30)) }
@@ -164,7 +173,8 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
     if let d = opt("--snap") { for t in all { _ = await sim.call("begin", t["id"]!); try? await sim.shot(nil).write(to: URL(fileURLWithPath: "\(d)/\(t["id"]!).jpg")) }; exit(0) }
     let url = opt("--url").flatMap(URL.init(string:))
     let maps = opt("--maps").map { Maps(dir: URL(fileURLWithPath: $0)) } // a folder of maps; without it there are none
-    let agent = Agent(desktop: sim, ui: UI(r: run), limit: opt("--limit").flatMap(Int.init), maps: maps) {
+    if CommandLine.arguments.contains("--memory") { sim.memory = madeUpMemory() }
+    let agent = Agent(desktop: sim, ui: UI(r: run), limit: opt("--limit").flatMap(Int.init), maps: maps, memory: sim.memory, approval: CommandLine.arguments.contains("--infer") ? .infer : .ask) {
         guard let url else { return CodexClient() }
         let c = LocalClient(url: url) { Sim.size }; c.onCall = { j in DispatchQueue.main.async { MainActor.assumeIsolated { run.calls.append(j) } } }; return c
     }

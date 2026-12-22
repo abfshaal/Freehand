@@ -8,6 +8,7 @@ import SwiftUI
 @MainActor final class SetupModel: ObservableObject {
     @Published var health = Health()
     @Published var useServer = false
+    @Published var asksFirst = AppSettings.asksFirst()
     @Published var serverText = ""
     @Published var serverNote: String?
     @Published var testing = false
@@ -142,7 +143,7 @@ struct SetupView: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Set up Freehand").font(.system(size: 22, weight: .bold))
-                Text("Freehand controls your Mac when you talk to it. It shows every click, asks before anything risky, and stops when you press Esc or touch the mouse.")
+                Text("Freehand controls your Mac when you talk to it. It shows every click, and stops when you press Esc or touch the mouse.")
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             GroupBox("Permissions") {
@@ -169,6 +170,12 @@ struct SetupView: View {
                         else { Button(m.signingIn ? "Waiting for browser…" : m.codexInstalled ? "Sign in" : "Set up") { m.signIn() }.disabled(m.signingIn) }
                     }
                 }
+            }
+            GroupBox("Approval") {
+                Toggle(isOn: Binding(get: { m.asksFirst }, set: { m.asksFirst = $0; AppSettings.setAsksFirst($0) })) {
+                    Text("Ask before sending, deleting, buying or running")
+                    Text(m.asksFirst ? "Freehand stops and waits for your yes each time." : "Your words decide: it sends when you say so, and otherwise leaves it ready and asks.").font(.system(size: 11)).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
             }
             GroupBox("Downloads") {
                 Row(done: m.health.speechModel, title: "Speech to text", detail: m.speechNote ?? "Parakeet, about 0.6 GB. Runs on this Mac.") {

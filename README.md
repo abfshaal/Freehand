@@ -1,6 +1,6 @@
 # Freehand
 
-![Freehand: talk to your Mac. It clicks, types and asks before anything risky.](docs/media/freehand-hero.png)
+![Freehand: talk to your Mac. It clicks, types and sends when you say so.](docs/media/freehand-hero.png)
 
 Live voice control for the Mac. Start a conversation and talk: Freehand works out what is meant for it, starts while you are still speaking, and shows every click, keystroke and menu on screen with its own pointer. It answers in text and never speaks.
 
@@ -37,15 +37,34 @@ Say "start writing the following prompt" (or "write", "type", "draft the followi
 - Audio is transcribed on your Mac and is not sent anywhere.
 - **By default, requests and screenshots of your screen go to OpenAI** through your own Codex sign-in. Freehand does not read or store that sign-in.
 - With your own model server chosen in setup (or `FREEHAND_LOCAL_URL` set), requests and screenshots go only to that server.
-- Freehand keeps no record of your requests or screens on disk.
+- Freehand keeps no record of your requests or screens on disk. It does remember the names and addresses of what you open, on this Mac: see [Memory and maps](#memory-and-maps).
+
+## Memory and maps
+
+**What you had open.** Freehand keeps a list of the pages, documents, terminal sessions and windows you had in front: title, address, when, and the words you asked for them with. So "reopen the planning page" or "back to the page I had before this one" works from any app: Freehand goes to the open tab or window, or opens it again. The list is one file, `~/Library/Application Support/Freehand/memory.json`, readable only by you. Password managers, sign-in values in addresses and what is written on a page are never kept. Private windows are left out too, but Freehand knows them by the English words in their title, such as "Incognito", so with a browser in another language turn this off first. Turn it off or empty it in **Settings…**.
+
+**What your apps are like.** **Learn my apps…** in the menu lets GPT-6.3 Astra, through your Codex sign-in, look at how you use this Mac and write short maps: what your projects and sites are called and where things are in your apps. You tick what it may look at:
+
+- your apps, with the names of buttons and shortcuts in those that are open
+- the names of buttons and fields in the pages open right now
+- the list of what you had open
+- what you typed to Claude Code and to Codex, without the answers
+- the titles of your ChatGPT and Claude chats on the web, from your browser's history
+
+**What you tick goes to OpenAI.** Email addresses and long keys are blanked out first, but other private things you typed can be in it. The model has no shell and no access to files, only these lists. The window shows the plan, each thing it looks at and why, and the time; the menu bar shows the step it is at. You can stop it, or undo what it wrote.
+
+Maps are text files in `~/Library/Application Support/Freehand/maps` that you can read and change. `app: *` at the top makes one count everywhere. The previous version of a changed map is kept in `maps/old`.
+
+With your own model server, the list and the maps go only there. With ChatGPT as the model, neither is used until you turn on **Remember what I open** or start **Learn my apps…**.
 
 ## Safety
 
 Rules in [Safety.swift](Sources/FreehandCore/Safety.swift) run on your Mac, whatever the model says:
 
 - It will not type into password fields or touch password managers.
-- It asks first before actions that look like sending, deleting, buying or installing, before running terminal commands, and before running AppleScript.
-- You can approve with the button, ⌃⌥Y, or your voice. By voice, only "yes" and "cancel" count ("no" also declines).
+- Actions that look like sending, deleting, buying or installing, terminal commands and AppleScript go ahead only if your own words ask for them ("send it", "let Sam know", "run the tests"). Plain wording is recognised on your Mac. For anything else the model must quote the words you said, and Freehand checks that you said them. Otherwise it leaves things ready and asks; answer "yes" or "send it". The larger model judges what a quote means, so this can go wrong.
+- To confirm every such step instead, turn on **Ask before sending, deleting, buying or running** in the setup window or Settings, or launch with `FREEHAND_ASK=1`.
+- In that mode you can approve with the button, ⌃⌥Y, or your voice. By voice, only "yes" and "cancel" count ("no" also declines).
 
 These rules look at labels, roles and app names, so they can miss something. Do not rely on them as your only protection.
 
@@ -67,7 +86,7 @@ Download `Freehand-<version>.dmg` from [Releases](https://github.com/abfshaal/Fr
 
 Nothing needs Terminal or Homebrew, and nothing is installed outside `~/Library/Application Support/Freehand`. A Codex or Ollama you already installed is used instead.
 
-**Settings…** (⌘,) in the menu bar menu has start at login, when the microphone turns itself off, update checks, the shortcuts, and privacy. **Setup and health check…** opens the setup window again.
+**Settings…** (⌘,) in the menu bar menu has start at login, when the microphone turns itself off, what Freehand remembers, update checks, the shortcuts, and privacy. **Setup and health check…** opens the setup window again.
 
 To build from source instead, with Swift 6:
 
@@ -82,7 +101,7 @@ open dist/Freehand.app
 |---|---|
 | ⌃⌥Space | Start or end a conversation |
 | ⌃⌥T | Type a request |
-| ⌃⌥Y | Approve what Freehand is asking about |
+| ⌃⌥Y | Approve what Freehand is asking about, if you turned asking on |
 | Esc | Stop |
 
 ## Running fully locally with open models
@@ -262,7 +281,7 @@ What did not help:
 - Letting the model finish in the same reply as its last step. It almost never took the offer, so we removed it.
 - Larger batches in llama.cpp (`-ub 2048`, `--mtmd-batch-max-tokens 4096`): no change. More draft tokens (7): slower. Three draft tokens instead of four: about 10% faster writing.
 
-Not solved: one simulated task (type a prompt into a coding agent without sending it) fails about half the time on either server, because the model presses Return. On a real Mac Freehand asks before a Return in a terminal.
+Not solved: one simulated task (type a prompt into a coding agent without sending it) fails about half the time on either server, because the model presses Return. On a real Mac Freehand holds back a Return in a terminal unless you asked for it.
 
 ### Deciding what is meant for Freehand
 
