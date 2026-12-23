@@ -14,6 +14,8 @@ public enum Cue: Equatable, Sendable {
     case noted(String)
     /// The user said yes or no to the question on screen.
     case answer(Bool)
+    /// Someone else is talking, or it cannot be told who. Their words go nowhere. over: they paused.
+    case stranger(unclear: Bool, over: Bool)
 }
 
 /// Follows speech while it is being spoken and hands over each request as soon as it is clear, without waiting for a pause.
@@ -23,6 +25,8 @@ public final class Conversation: @unchecked Sendable {
     public var status: () async -> (doing: String?, said: String?) = { (nil, nil) }
     /// The question waiting for an OK on screen, if it was already there when this phrase began.
     public var question: () async -> String? = { nil }
+    /// Finds the owner's part of what was heard, when Freehand listens to one person only.
+    public var pick: (([Float], _ final: Bool) async -> Picked)?
     private let transcribe: ([Float]) async -> String, classify: (String, String?, String?, Bool) async -> Heard
     private let follow: (String, String, String) async -> Follow // the phrase, what is being dictated, the words before it
     private let asksMore: (String) async -> Bool // whether a sentence that says stop also asks for something else
@@ -31,6 +35,8 @@ public final class Conversation: @unchecked Sendable {
     // Touched only from the chain, one step at a time.
     private var carry = Utterance(), last: [String] = [], asked = 0, sent = 0, halted = false
     private var glued = false // the last piece was cut off mid-speech, so this one belongs to it
+    private var mine: [Float] = [] // the owner's part of this phrase, as last found
+    private var used = 0 // samples at the start of this phrase that were dealt with, while someone else talks on
     private var drafting = false // a prompt for another model is being composed
     private var dictating = false, openUntil = Date.distantPast, continuing: Bool? // continuing is decided when a phrase begins
     private var topic = "", lastText = "" // what is being dictated, and its latest words
@@ -46,16 +52,40 @@ public final class Conversation: @unchecked Sendable {
     public func feed(_ samples: [Float], final: Bool, cut: Bool = false) {
         lock.withLock {
             if !final, pending > 0 { return }
-            enqueue { await self.take(await self.transcribe(samples), final: final, cut: cut) }
+            enqueue { await self.hear(samples, final: final, cut: cut) }
         }
     }
-    public func reset() { lock.withLock { enqueue { self.carry.clear(); self.next(); self.glued = false; self.dictating = false; self.drafting = false } } }
+    public func reset() { lock.withLock { enqueue { self.carry.clear(); self.next(); self.glued = false; self.mine = []; self.used = 0; self.dictating = false; self.drafting = false } } }
     /// A task just ended. People read what was typed before they go on, so the dictation window starts again here.
     public func worked() { lock.withLock { enqueue { self.openUntil = max(self.openUntil, Date().addingTimeInterval(Self.window)) } } }
     public func finish() async { await lock.withLock { chain }?.value }
     private func enqueue(_ work: @escaping () async -> Void) {
         pending += 1; let before = chain
         chain = Task { await before?.value; await work(); self.lock.withLock { self.pending -= 1 } }
+    }
+    private func hear(_ samples: [Float], final: Bool, cut: Bool) async {
+        guard let pick else { return await take(await transcribe(samples), final: final, cut: cut) }
+        let from = min(used, samples.count), s = from > 0 ? Array(samples[from...]) : samples
+        if final { used = 0 }
+        guard s.count >= 9_600 || (final && from == 0) else { if final { mine = []; next() }; return }
+        let p = await pick(s, final)
+        if p.whose == .mine {
+            mine = p.sound
+            // The owner is done, though someone else talks on: do not wait for them.
+            let over = !final && p.ended != nil
+            await take(await transcribe(p.sound), final: final || over, cut: cut && p.ended == nil)
+            if final || over { mine = [] }
+            if over, let e = p.ended { used = from + e; await emit(.stranger(unclear: false, over: false)) }
+            return
+        }
+        if final, !mine.isEmpty { let m = mine; mine = []; return await take(await transcribe(m), final: true) } // it was the owner a moment ago, and part of it may be under way
+        // Anyone may stop a task: refusing the owner's "stop" would be worse. Only something that short is turned into text.
+        if !halted, s.count <= 40_000, await status().doing != nil, Gate.rule(await transcribe(s), working: true, asked: false) == .stop {
+            halted = true; await emit(.stop)
+        } else if final || (p.whose == .other && s.count >= 32_000) { // a wrong guess early in a phrase must not end the wait for the owner's words
+            await emit(.stranger(unclear: p.whose == .unclear, over: final))
+        }
+        if final { next(); glued = false }
     }
     private func next() { last = []; asked = 0; sent = 0; halted = false; continuing = nil }
     private func emit(_ c: Cue) async { await onCue?(c) }

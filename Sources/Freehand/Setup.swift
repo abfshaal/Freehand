@@ -138,6 +138,7 @@ private struct Row<Trailing: View>: View {
 struct SetupView: View {
     @ObservedObject var m: SetupModel
     let relaunch: () -> Void, finish: () -> Void
+    var openVoice: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -171,11 +172,18 @@ struct SetupView: View {
                     }
                 }
             }
-            GroupBox("Approval") {
+            GroupBox("Your choices") {
                 Toggle(isOn: Binding(get: { m.asksFirst }, set: { m.asksFirst = $0; AppSettings.setAsksFirst($0) })) {
                     Text("Ask before sending, deleting, buying or running").font(.system(size: 13, weight: .semibold))
                     Text(m.asksFirst ? "Freehand stops and waits for your yes each time." : "Your words decide: it sends when you say so, and otherwise leaves it ready and asks.").font(.system(size: 11)).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Only listen to my voice (optional)").font(.system(size: 13, weight: .semibold))
+                        Text("Leaves out what other people say. Read a short text aloud and Freehand learns your voice, on this Mac.").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0); Button("Set up…") { openVoice() }
+                }.padding(.vertical, 5)
             }
             GroupBox("Downloads") {
                 Row(done: m.health.speechModel, title: "Speech to text", detail: m.speechNote ?? "Parakeet, about 0.6 GB. Runs on this Mac.") {
@@ -198,13 +206,13 @@ struct SetupView: View {
 /// Holds the setup window. Choosing another model takes a restart, so the agent is only ever built once.
 @MainActor final class SetupWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?, model: SetupModel?
-    var onFinish: ((_ changedModel: Bool) -> Void)?
+    var onFinish: ((_ changedModel: Bool) -> Void)?, openVoice: (() -> Void)?
 
     func show(gate: Gate, ollama: OllamaServer, transcriber: Transcriber) {
         NSApp.activate(ignoringOtherApps: true)
         if let window { window.makeKeyAndOrderFront(nil); return }
         let m = SetupModel(gate: gate, ollama: ollama, transcriber: transcriber); model = m
-        let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(m: m, relaunch: { Self.relaunch() }, finish: { [weak self] in self?.finish() })))
+        let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(m: m, relaunch: { Self.relaunch() }, finish: { [weak self] in self?.finish() }, openVoice: { [weak self] in self?.openVoice?() })))
         w.title = "Freehand"; w.styleMask = [.titled, .closable]; w.dress(); w.isReleasedWhenClosed = false; w.delegate = self; w.center()
         window = w; m.start(); w.makeKeyAndOrderFront(nil)
     }

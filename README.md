@@ -20,6 +20,10 @@ Some everyday requests can only mean one thing, and Freehand does those at once 
 
 The larger model is either GPT-6.1 Terra through the Codex CLI, or an open model on a machine you control.
 
+### Only your voice
+
+Off by default. In **Settings…** under Voice, read a short text aloud and Freehand learns what you sound like. After that, speech from other people is dropped before it is turned into text. It is a filter for a room with other people in it, not a lock: a recording of you passes, similar voices sometimes do, and words spoken over yours can get in. When others talk before, after or over you, Freehand looks for your part and leaves theirs out; it misses you when they are as loud as you or louder. Very short phrases are the hardest to tell apart, so Freehand is more lenient with them for a few seconds after you spoke. Anyone can say "stop" while a task runs; for that, short phrases are turned into text on your Mac and thrown away if they are anything else. The voice model is a 15 MB download.
+
 ### When the screen changes
 
 [TaskCoordinator](Sources/FreehandCore/TaskCoordinator.swift) chooses a direct command, an exact Accessibility match, or a visual plan. All three use the same safety rules. A correction interrupts the current batch; the local model client also discards plans returned while a correction was waiting.
@@ -35,6 +39,7 @@ Say "start writing the following prompt" (or "write", "type", "draft the followi
 ## Privacy
 
 - Audio is transcribed on your Mac and is not sent anywhere.
+- If you turn on **Only listen to my voice**, Freehand keeps a description of your voice in numbers in one file, `~/Library/Application Support/Freehand/voice.json`, readable only by you. The recording it came from is not kept. Delete it in **Settings…** under Voice.
 - **By default, requests and screenshots of your screen go to OpenAI** through your own Codex sign-in. Freehand does not read or store that sign-in.
 - With your own model server chosen in setup (or `FREEHAND_LOCAL_URL` set), requests and screenshots go only to that server.
 - Freehand keeps no record of your requests or screens on disk. It does remember the names and addresses of what you open, on this Mac: see [Memory and maps](#memory-and-maps).

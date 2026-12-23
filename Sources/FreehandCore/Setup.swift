@@ -84,6 +84,9 @@ public enum AppSettings {
     public static func setAsksFirst(_ on: Bool, _ d: UserDefaults = .standard) { d.set(on, forKey: "askFirst") }
     public static func checksUpdates(_ d: UserDefaults = .standard) -> Bool { d.object(forKey: "checkUpdates") as? Bool ?? true }
     public static func setChecksUpdates(_ on: Bool, _ d: UserDefaults = .standard) { d.set(on, forKey: "checkUpdates") }
+    /// Whether only the owner's voice counts. It needs a voice to compare with, so it is off until one is recorded.
+    public static func onlyMyVoice(_ d: UserDefaults = .standard) -> Bool { d.bool(forKey: "onlyMyVoice") }
+    public static func setOnlyMyVoice(_ on: Bool, _ d: UserDefaults = .standard) { d.set(on, forKey: "onlyMyVoice") }
     /// Whether Freehand remembers what the user opens. With a server of their own it does unless they say no; the list would go to a cloud model with every request, so there it waits for a yes.
     public static func remembers(_ brain: Brain, _ d: UserDefaults = .standard) -> Bool {
         if case .server = brain { return d.object(forKey: "remember") as? Bool ?? true }

@@ -29,12 +29,13 @@ import SwiftUI
     @Published var updateNote: String?
     @Published var checking = false
     @Published var release: Release?
+    @Published var page = SettingsView.Page.general
     @Published var remembers: Bool
     @Published var remembered: Int
-    let memory: Memory, onRemember: (Bool) -> Void, openLearn: () -> Void, openSetup: () -> Void
+    let memory: Memory, voice: VoiceSetup, onRemember: (Bool) -> Void, openLearn: () -> Void, openSetup: () -> Void
 
-    init(memory: Memory, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
-        self.memory = memory; self.onRemember = onRemember; self.openLearn = openLearn; self.openSetup = openSetup
+    init(memory: Memory, voice: VoiceSetup, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
+        self.memory = memory; self.voice = voice; self.onRemember = onRemember; self.openLearn = openLearn; self.openSetup = openSetup
         remembers = memory.isOn; remembered = memory.visits.count
     }
     var cloud: Bool { if case .terra = Preferences.load().brain { true } else { false } }
@@ -71,12 +72,12 @@ import SwiftUI
 
 struct SettingsView: View {
     enum Page: String, CaseIterable {
-        case general = "General", model = "Model", approval = "Approval", memory = "Memory", shortcuts = "Shortcuts", about = "About"
-        var icon: String { switch self { case .general: "gearshape.fill"; case .model: "cpu.fill"; case .approval: "hand.raised.fill"; case .memory: "clock.arrow.circlepath"; case .shortcuts: "command"; case .about: "info.circle.fill" } }
+        case general = "General", voice = "Voice", model = "Model", approval = "Approval", memory = "Memory", shortcuts = "Shortcuts", about = "About"
+        var icon: String { switch self { case .general: "gearshape.fill"; case .voice: "waveform"; case .model: "cpu.fill"; case .approval: "hand.raised.fill"; case .memory: "clock.arrow.circlepath"; case .shortcuts: "command"; case .about: "info.circle.fill" } }
     }
     @ObservedObject var m: SettingsModel
     @ObservedObject var status: ModelStatus
-    @State var page = Page.general
+    private var page: Page { m.page }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -94,7 +95,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 9) { FreehandMark(size: 26); Text("Freehand").font(.system(size: 15, weight: .bold)) }.padding(.leading, 8).padding(.bottom, 14)
             ForEach(Page.allCases, id: \.self) { p in
-                Button { page = p } label: {
+                Button { m.page = p } label: {
                     HStack(spacing: 9) {
                         Image(systemName: p.icon).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(page == p ? Color.notchBlue : .secondary).frame(width: 20)
                         Text(p.rawValue).font(.system(size: 13, weight: page == p ? .semibold : .medium)).foregroundStyle(page == p ? .primary : .secondary)
@@ -116,6 +117,7 @@ struct SettingsView: View {
     @ViewBuilder private var content: some View {
         switch page {
         case .general: general
+        case .voice: VoicePage(v: m.voice)
         case .model: model
         case .approval: approval
         case .memory: remembering
@@ -262,11 +264,12 @@ struct SettingsView: View {
 }
 
 @MainActor final class SettingsWindow: NSObject, NSWindowDelegate {
-    private var window: NSWindow?
-    func show(status: ModelStatus, memory: Memory, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
+    private var window: NSWindow?, model: SettingsModel?
+    func show(page: SettingsView.Page? = nil, status: ModelStatus, memory: Memory, voice: VoiceSetup, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
         NSApp.activate(ignoringOtherApps: true); status.check()
-        if let window { window.makeKeyAndOrderFront(nil); return }
-        let w = Self.make(SettingsView(m: SettingsModel(memory: memory, onRemember: onRemember, openLearn: openLearn, openSetup: openSetup), status: status))
+        if let window { if let page { model?.page = page }; window.makeKeyAndOrderFront(nil); return }
+        let m = SettingsModel(memory: memory, voice: voice, onRemember: onRemember, openLearn: openLearn, openSetup: openSetup); m.page = page ?? .general; model = m
+        let w = Self.make(SettingsView(m: m, status: status))
         w.delegate = self; w.center()
         window = w; w.makeKeyAndOrderFront(nil)
     }
@@ -277,5 +280,5 @@ struct SettingsView: View {
         w.setContentSize(NSSize(width: 720, height: 480))
         return w
     }
-    func windowWillClose(_ n: Notification) { window = nil }
+    func windowWillClose(_ n: Notification) { model?.voice.cancel(); window = nil; model = nil }
 }

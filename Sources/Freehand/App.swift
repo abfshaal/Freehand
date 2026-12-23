@@ -15,6 +15,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate, desktop] in await judge(gate, desktop, $0, $1, $2, $3) }, follow: { [gate] in await gate.follow($0, dictating: $1, last: $2) }, asksMore: { [gate] in await gate.asksMore($0) })
     var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
     var live = false, busy = false, idle: Timer?, lastUseful = Date()
+    let voice = VoiceSetup()
+    var stranger = false // the one talking now is not the owner, so nothing waits for them
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
     var phraseBegan = Date.distantPast, question: (text: String, shown: Date)?
     var said = "", asked = false, tokens = (all: 0, fresh: 0, calls: 0), session = 0, tokenItem: NSMenuItem?
@@ -43,10 +45,12 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         let talk = self.talk
         talk.status = { [weak self] in await self?.status() ?? (nil, nil) }
         talk.question = { [weak self] in await self?.openQuestion() }
+        talk.pick = { [guardian = voice.guardian] in await guardian.pick($0, final: $1) }
+        voice.beforeRecording = { [weak self] in if self?.live == true { self?.endLive("Conversation ended") } }
         talk.onCue = { [weak self] c in await self?.cue(c) }
         listener.onPartial = { talk.feed($0, final: false) }
         listener.onPhrase = { talk.feed($0, final: true, cut: $1) }
-        listener.onSpeech = { on in DispatchQueue.main.async { self.talking = on; self.lastSpeech = Date(); if on { self.phraseBegan = Date() } }; if on { Task { if await self.live { try? await self.desktop.screen.begin(); if await !self.busy { await self.agent.prepare() } } } } } // capture is ready before the sentence ends
+        listener.onSpeech = { on in DispatchQueue.main.async { self.talking = on; if on || !self.stranger { self.lastSpeech = Date() }; if on { self.phraseBegan = Date(); self.stranger = false } }; if on { Task { if await self.live { try? await self.desktop.screen.begin(); if await !self.busy { await self.agent.prepare() } } } } } // capture is ready before the sentence ends
         let flag = agent.stopFlag
         monitor.onTakeover = { why in
             flag.set() // halts input immediately, before anything else is scheduled
@@ -70,6 +74,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         }
 
         startMonitor()
+        setup.openVoice = { [weak self] in self?.showSettings(.voice) }
         setup.onFinish = { changed in if changed { SetupWindow.relaunch() } }
         Task { [gate, ollama] in if !(await SetupModel.check(gate: gate, ollama: ollama)).complete { self.openSetup() } }
         let key = HotKeys.shared.add(kVK_Space) { if $0 { self.toggleLive() } }
@@ -92,7 +97,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     func applicationWillTerminate(_ n: Notification) { let a = agent!; learn.model.stop(); listener.stop(); ollama.terminate(); Task.detached { await a.shutdown() }; usleep(100_000) }
 
     @objc func openSetup() { setup.show(gate: gate, ollama: ollama, transcriber: transcriber) }
-    @objc func openSettings() { settings.show(status: modelStatus, memory: memory, onRemember: { [weak self] on in self?.remember(on) }, openLearn: { [weak self] in self?.openLearn() }) { [weak self] in self?.openSetup() } }
+    @objc func openSettings() { showSettings(nil) }
+    func showSettings(_ page: SettingsView.Page?) { settings.show(page: page, status: modelStatus, memory: memory, voice: voice, onRemember: { [weak self] on in self?.remember(on) }, openLearn: { [weak self] in self?.openLearn() }) { [weak self] in self?.openSetup() } }
     func remember(_ on: Bool) { AppSettings.setRemembers(on, Preferences.load().brain); memory.isOn = on; Task { await agent.share(on) } }
     @objc func openLearn() {
         learn.model.openSetup = { [weak self] in self?.openSetup() }
@@ -156,13 +162,14 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     func startLive() {
         guard !live else { return }
         guard ready() else { return }
-        live = true; lastUseful = Date()
+        voice.cancel(); live = true; lastUseful = Date()
         overlay.show(.busy, "Starting", "Loading the local models")
         Task {
             do {
                 try await ollama.ensure(gate)
                 _ = await gate.classify("open the window", doing: nil, assistantSaid: nil) // loads the model
                 try await transcriber.load()
+                if voice.isOn { try await voice.guardian.load() }
                 guard live else { return }
                 if let f = ProcessInfo.processInfo.environment["FREEHAND_PLAY"] { // tests: a recording stands in for the microphone
                     let s = try AudioFile.samples(URL(fileURLWithPath: f)); Task { try? await self.listener.replay(s) }
@@ -196,6 +203,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         guard live else { return }
         switch c {
         case .caption(let s):
+            if talking { lastSpeech = Date() }
+            stranger = false
             if overlay.isConfirming { return }
             overlay.show(busy ? .busy : .listening, s, busy ? "\(doing)   ·   Esc to stop" : "Listening")
         case .request(let text, let whole, let first, let more):
@@ -222,6 +231,14 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         case .unfinished(let s): log("unfinished"); if !busy { overlay.show(.listening, s, "Go on…") }
         case .noted(let s): log("noted"); if !busy { overlay.show(.listening, s, "Noted. Say what to do with it.") }
         case .ignored: log("ignored"); if busy { overlay.show(.busy, request, "\(doing)   ·   Esc to stop") } else { rest(); await desktop.screen.end() }
+        case .stranger(let unclear, let over):
+            stranger = true
+            guard over else { return }
+            log(unclear ? "voice unclear" : "another voice")
+            if !busy {
+                if unclear { overlay.show(.listening, "Didn’t recognise your voice", "Say it again, a little longer", hideAfter: 2.5) }
+                await desktop.screen.end()
+            }
         case .stop: lastUseful = Date(); if busy { agent.stopFlag.set(); await halt() } else { rest() } // waits, so that it cannot hit the request that follows
         }
     }
@@ -286,14 +303,14 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     func settled() async {
         guard live else { return }
         let limit = Date().addingTimeInterval(20) // a television must not hold it up for ever
-        while live, Date() < limit, !agent.stopFlag.isSet, talking || Date().timeIntervalSince(lastSpeech) < 0.6 { try? await Task.sleep(for: .milliseconds(50)) }
+        while live, Date() < limit, !agent.stopFlag.isSet, (talking && !stranger) || Date().timeIntervalSince(lastSpeech) < 0.6 { try? await Task.sleep(for: .milliseconds(50)) }
         await talk.finish()
     }
     /// Whether the user is done talking and added nothing: what they say next may change what should be sent.
     func finished() async -> Bool {
         guard live else { return true }
         let before = pieces, limit = Date().addingTimeInterval(45) // a television must not hold it up for ever
-        while live, Date() < limit, !agent.stopFlag.isSet, talking || Date().timeIntervalSince(lastSpeech) < 2 { try? await Task.sleep(for: .milliseconds(50)) }
+        while live, Date() < limit, !agent.stopFlag.isSet, (talking && !stranger) || Date().timeIntervalSince(lastSpeech) < 2 { try? await Task.sleep(for: .milliseconds(50)) }
         if agent.stopFlag.isSet { return false }
         await talk.finish() // the last words may still be on their way from sound to text
         if pieces != before { log("not yet: still talking"); return false }
