@@ -90,7 +90,7 @@ struct LearnView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if m.phase == .ready { ready } else { progress }
-        }.padding(22).frame(width: 640)
+        }.padding(22).frame(width: 640).freehandLook()
     }
 
     private var ready: some View {
@@ -117,7 +117,7 @@ struct LearnView: View {
             HStack {
                 if m.signedIn == false { Text("Freehand is not signed in to ChatGPT yet.").font(.system(size: 12)).foregroundStyle(.orange); Button("Open Setup…") { m.openSetup?() } }
                 Spacer()
-                Button("Start") { m.start() }.keyboardShortcut(.defaultAction).disabled(m.sources.isEmpty || m.signedIn != true)
+                Button("Start") { m.start() }.keyboardShortcut(.defaultAction).buttonStyle(SoftButton(strong: true)).disabled(m.sources.isEmpty || m.signedIn != true)
             }
         }
     }
@@ -139,7 +139,7 @@ struct LearnView: View {
         }
     }
 
-    private var tint: Color { switch m.phase { case .failed: .red; case .done: .green; case .stopped: .orange; default: .accentColor } }
+    private var tint: Color { switch m.phase { case .failed: .red; case .done: .notchGreen; case .stopped: .notchAmber; default: .notchBlue } }
     private var header: some View {
         HStack(alignment: .top, spacing: 10) {
             Group {
@@ -176,7 +176,7 @@ struct LearnView: View {
             Group {
                 switch s.state {
                 case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                case .working: Image(systemName: m.isRunning ? "arrow.right.circle.fill" : "minus.circle").foregroundStyle(m.isRunning ? Color.accentColor : .secondary)
+                case .working: Image(systemName: m.isRunning ? "arrow.right.circle.fill" : "minus.circle").foregroundStyle(m.isRunning ? Color.notchBlue : .secondary)
                 case .pending: Image(systemName: "circle").foregroundStyle(.tertiary)
                 }
             }.font(.system(size: 13)).frame(width: 16)
@@ -231,7 +231,7 @@ struct LearnView: View {
         if let window { window.makeKeyAndOrderFront(nil); return }
         model.check()
         let w = NSWindow(contentViewController: NSHostingController(rootView: LearnView(m: model)))
-        w.title = "Learn my apps"; w.styleMask = [.titled, .closable, .miniaturizable]; w.isReleasedWhenClosed = false; w.delegate = self; w.center()
+        w.title = "Learn my apps"; w.styleMask = [.titled, .closable, .miniaturizable]; w.dress(); w.isReleasedWhenClosed = false; w.delegate = self; w.center()
         window = w; w.makeKeyAndOrderFront(nil)
     }
     func windowWillClose(_ n: Notification) { window = nil }

@@ -124,7 +124,7 @@ private struct Row<Trailing: View>: View {
     @ViewBuilder var trailing: Trailing
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: done ? "checkmark.circle.fill" : "circle.dashed").foregroundStyle(done ? .green : .orange).font(.system(size: 17)).frame(width: 20)
+            Image(systemName: done ? "checkmark.circle.fill" : "circle.dashed").foregroundStyle(done ? Color.notchGreen : .notchAmber).font(.system(size: 17)).frame(width: 20)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .semibold))
                 Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -173,7 +173,7 @@ struct SetupView: View {
             }
             GroupBox("Approval") {
                 Toggle(isOn: Binding(get: { m.asksFirst }, set: { m.asksFirst = $0; AppSettings.setAsksFirst($0) })) {
-                    Text("Ask before sending, deleting, buying or running")
+                    Text("Ask before sending, deleting, buying or running").font(.system(size: 13, weight: .semibold))
                     Text(m.asksFirst ? "Freehand stops and waits for your yes each time." : "Your words decide: it sends when you say so, and otherwise leaves it ready and asks.").font(.system(size: 11)).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
             }
@@ -189,9 +189,9 @@ struct SetupView: View {
             HStack {
                 Text(m.health.complete ? "All set. Press ⌃⌥Space to start talking, or ⌃⌥T to type." : "\(m.health.missing.count) left").font(.system(size: 12)).foregroundStyle(.secondary)
                 Spacer()
-                Button(m.health.complete ? "Start using Freehand" : "Later") { finish() }.keyboardShortcut(.defaultAction)
+                Button(m.health.complete ? "Start using Freehand" : "Later") { finish() }.keyboardShortcut(.defaultAction).buttonStyle(SoftButton(strong: true))
             }
-        }.padding(22).frame(width: 600)
+        }.padding(22).frame(width: 600).freehandLook()
     }
 }
 
@@ -205,7 +205,7 @@ struct SetupView: View {
         if let window { window.makeKeyAndOrderFront(nil); return }
         let m = SetupModel(gate: gate, ollama: ollama, transcriber: transcriber); model = m
         let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(m: m, relaunch: { Self.relaunch() }, finish: { [weak self] in self?.finish() })))
-        w.title = "Freehand"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.delegate = self; w.center()
+        w.title = "Freehand"; w.styleMask = [.titled, .closable]; w.dress(); w.isReleasedWhenClosed = false; w.delegate = self; w.center()
         window = w; m.start(); w.makeKeyAndOrderFront(nil)
     }
     private func finish() { window?.close() }
