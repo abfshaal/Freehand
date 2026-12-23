@@ -39,7 +39,7 @@ public enum Safety {
     }
 
     public static func assess(_ a: Action, _ c: SafetyContext) -> Verdict {
-        let touches: Set<Action.Kind> = [.click, .drag, .type, .key, .menu, .press, .setValue, .clipboardGet, .session]
+        let touches: Set<Action.Kind> = [.click, .drag, .type, .key, .menu, .press, .setValue, .clipboardGet, .session, .screenshot]
         if touches.contains(a.kind), secretApps.contains(c.bundleID) { return .block("\(c.appName) holds passwords, so Freehand stays out of it") }
         if [.type, .setValue].contains(a.kind), c.secureField { return .block("That is a password field. Please type it yourself") }
         if a.kind == .applescript { return .confirm("Run this AppleScript?\n\(a.text ?? "")") }

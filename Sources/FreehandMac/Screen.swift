@@ -110,6 +110,22 @@ public final class Screen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         return VisualSnapshot(map: m, width: w, height: h) { x, y in let i = (y * w + x) * 4; return SIMD3(data[i], data[i + 1], data[i + 2]) }
     }
 
+    /// A sharp picture of the screen or a part of it (in points of the main display), without the pointer and Freehand's own drawings.
+    func picture(of area: CGRect?) async throws -> CGImage {
+        try await begin()
+        guard let f = lock.withLock({ filter }) else { throw CodexError(message: "No screen image. Check Screen Recording permission") }
+        let c = SCStreamConfiguration(), k = CGFloat(f.pointPixelScale), display = map.display
+        c.width = Int(display.width * k); c.height = Int(display.height * k); c.showsCursor = false
+        let img = try await SCScreenshotManager.captureImage(contentFilter: f, configuration: c)
+        guard let area else { return img }
+        guard let r = Self.pixels(area, on: display, scale: k), let part = img.cropping(to: r) else { throw CodexError(message: "that area is off screen") }
+        return part
+    }
+    static func pixels(_ area: CGRect, on display: CGRect, scale: CGFloat) -> CGRect? {
+        let r = area.intersection(display)
+        return r.width < 1 || r.height < 1 ? nil : CGRect(x: (r.minX - display.minX) * scale, y: (r.minY - display.minY) * scale, width: r.width * scale, height: r.height * scale).integral
+    }
+
     func change(for action: Action, map: ScreenMap) -> String? {
         let (before, frame) = lock.withLock { (reference, latest) }
         guard let before, let frame else { return "the live screen is unavailable" }

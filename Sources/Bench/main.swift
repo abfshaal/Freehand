@@ -64,6 +64,9 @@ func lit(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(with
         case .press: return try ok(await call("press", a.element!))
         case .setValue: return try ok(await call("setv", a.element!, a.text!))
         case .clipboardSet: await js("S.clip=\(lit(a.text!))"); return "ok"
+        case .screenshot:
+            let what = a.op == "window" ? "window" : a.x == nil ? "screen" : "area \(Int(a.x!)),\(Int(a.y!)) \(Int(a.width!))x\(Int(a.height!))"
+            await js("S.clip='[picture: '+sim.where()+' '+\(lit(what))+']';(S.shots=S.shots||[]).push(S.clip+\(lit(a.op == "file" ? " FILE" : "")))"); return "a picture of \(what == "screen" ? "the whole screen" : what == "window" ? "the front window" : "that part of the screen") is on the clipboard, ready for cmd+v" + (a.op == "file" ? ", and saved as ~/Desktop/Screenshot.png" : ". No file was saved")
         case .clear: _ = await call("key", "cmd+a"); return await call("key", "delete")
         case .clipboardGet: return "clipboard: \(await js("S.clip") as? String ?? "")"
         case .applescript: throw CodexError(message: "scripts are not available")

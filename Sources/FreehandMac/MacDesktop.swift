@@ -342,7 +342,13 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             }
             try Input.type(a.text!, stop: stop)
             if !["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) { return "sent, but no text field reported focus; check that it landed" }
-        case .key: Input.key(KeyMap.parse(a.keys!)!)
+        case .key:
+            let k = KeyMap.parse(a.keys!)!
+            if k == KeyMap.parse("cmd+v")!, Safety.terminals.contains(front?.bundleIdentifier ?? ""), Self.onlyPicture(.general) { // coding agents take a picture with ctrl+v; cmd+v does nothing there
+                Input.key(KeyMap.parse("ctrl+v")!); return "the clipboard holds a picture, so ctrl+v was pressed, which is how a terminal takes one"
+            }
+            Input.key(k)
+        case .screenshot: return try await copyPicture(a, stop)
         case .clear: // a terminal has no select-all for its input line; ctrl+c empties it
             if Safety.terminals.contains(front?.bundleIdentifier ?? "") { Input.key(KeyMap.parse("ctrl+c")!) } else {
                 Input.key(KeyMap.parse("cmd+a")!); try await pause(0.05, stop); Input.key(KeyMap.parse("delete")!)
@@ -389,7 +395,7 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
             let seen = Exact.match(a.text!, in: screenText())
             NSPasteboard.general.clearContents(); NSPasteboard.general.setString(seen ?? a.text!, forType: .string)
             if let seen { return "copied \"\(seen)\", which is what the screen shows; what you wrote differed from it" }
-        case .clipboardGet: return "clipboard: \((NSPasteboard.general.string(forType: .string) ?? "(no text)").prefix(8000))"
+        case .clipboardGet: return "clipboard: \((NSPasteboard.general.string(forType: .string) ?? (Self.onlyPicture(.general) ? "(a picture, no text)" : "(no text)")).prefix(8000))"
         case .applescript: return try await osascript(a.text!, stop)
         case .highlight:
             let w = a.width ?? 60, h = a.height ?? 60
@@ -402,6 +408,37 @@ public final class MacDesktop: Desktop, @unchecked Sendable {
         case .wait: try await pause(min(5, max(0, a.value ?? 0.5)), stop)
         }
         return "ok"
+    }
+
+    // MARK: Screenshots
+
+    static func onlyPicture(_ p: NSPasteboard) -> Bool {
+        let t = p.types ?? []
+        return (t.contains(.png) || t.contains(.tiff)) && !t.contains(.string) && !t.contains(.fileURL)
+    }
+    /// To the clipboard, and to a file only when asked: a picture is nearly always wanted somewhere else.
+    private func copyPicture(_ a: Action, _ stop: StopFlag) async throws -> String {
+        var area: CGRect?, what = "the whole screen"
+        if a.op == "window" {
+            guard let r = frontWindow()?.frame else { throw CodexError(message: "no window is in front") }
+            area = r; what = "the front window"
+        } else if let x = a.x, let y = a.y, let w = a.width, let h = a.height {
+            let m = screen.map, p = m.toScreen(x, y), q = m.toScreen(x + w, y + h)
+            area = CGRect(x: p.x, y: p.y, width: q.x - p.x, height: q.y - p.y); what = "that part of the screen"
+        }
+        let img = try await screen.picture(of: area)
+        if stop.isSet { throw Stopped() }
+        guard let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) else { throw CodexError(message: "could not make the picture") }
+        NSPasteboard.general.clearContents()
+        guard NSPasteboard.general.setData(png, forType: .png) else { throw CodexError(message: "could not put the picture on the clipboard") }
+        let done = "a picture of \(what) is on the clipboard, ready for cmd+v"
+        guard a.op == "file" else { return done + ". No file was saved" }
+        let set = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location").map { ($0 as NSString).expandingTildeInPath }
+        let folder = set.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? NSHomeDirectory() + "/Desktop"
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        let path = folder + "/Screenshot \(f.string(from: Date())).png"
+        try png.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
+        return done + ", and saved as \(path)"
     }
 
     private func pause(_ s: Double, _ stop: StopFlag) async throws {

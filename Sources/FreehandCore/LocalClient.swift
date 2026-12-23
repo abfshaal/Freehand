@@ -141,6 +141,8 @@ public final class LocalClient: Backend, @unchecked Sendable {
             t("open_app", "Open or switch to an app by name", ["text": "string"]),
             t("open_url", "Open a web address", ["text": "string"]),
             t("clipboard_set", "Copy: put this text on the clipboard, exactly as you read it on screen. Paste it later with press_key cmd+v", ["text": "string"]),
+            t("screenshot", "Take a screenshot: copies a picture to the clipboard, to paste with press_key cmd+v. With no arguments it is the whole screen, which is the usual way; with x, y, width and height, that area; with op window, only the front window", [:], ["x": "coord", "y": "coord", "width": "coord", "height": "coord", "op": "string"], risk: false),
+            t("save_screenshot", "Save a picture of the whole screen as a file, only when the user says to save it or asks for a file. Otherwise use screenshot", [:], risk: false),
             t("menu", "Choose a menu bar item in the front app, such as [\"File\", \"New Window\"]", ["path": "list"]),
             t("press_control", "Press a button or other control in the window, by the id read_ui listed for it. Only after read_ui", ["element": "string"]),
             t("set_value", "Fill a field by its id from read_ui", ["element": "string", "text": "string"]),
@@ -174,7 +176,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
         return "I could not finish: " + l.replacing(#/^\d+\. (\w+ )?(FAILED: )?/#, with: "").replacing(#/ (Remaining actions skipped|Stop and report)\.?/#, with: "")
     }
     /// The names local models see say what a tool is for: with "press" and "key" they reached for press when they meant a key.
-    static let flatNames = ["press_key": "key", "press_control": "press", "clear_typed": "clear"]
+    static let flatNames = ["press_key": "key", "press_control": "press", "clear_typed": "clear", "save_screenshot": "screenshot"]
     static let numbers: Set<String> = ["x", "y", "to_x", "to_y", "dx", "dy", "width", "height", "value", "count"]
     /// Runs of plain actions become one batch for the agent; look and read_ui stay separate.
     static func grouped(_ calls: [(id: String, name: String, args: JSON)]) -> [(ids: [String], tool: String, args: JSON)] {
@@ -182,7 +184,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
         for c in calls {
             let name = flatNames[c.name] ?? c.name
             guard Action.Kind(rawValue: name) != nil else { out.append(([c.id], c.name, c.args)); continue }
-            var a = c.args; a["type"] = name
+            var a = c.args; a["type"] = name; if c.name == "save_screenshot" { a["op"] = "file" }
             if let l = out.last, l.tool == "act", l.ids.count < 20 {
                 out[out.count - 1] = (l.ids + [c.id], "act", ["actions": (l.args["actions"] as! [JSON]) + [a]])
             } else { out.append(([c.id], "act", ["actions": [a]])) }
@@ -380,7 +382,8 @@ public final class LocalClient: Backend, @unchecked Sendable {
                             if res["unchanged"] as? Bool ?? before.map({ Self.same($0, shot) }) ?? false { out += "\nNothing has changed yet. If you are waiting for something to finish, wait again. Otherwise go on." }
                             before = shot
                         } else if profile.help.notice, g.tool == "act", !blocked, let shot {
-                            let still = res["unchanged"] as? Bool ?? before.map { Self.same($0, shot) } ?? false
+                            let copied = out.split(separator: "\n").last?.contains("screenshot: ") == true // a copied picture changes nothing on screen, and has still worked
+                            let still = !copied && (res["unchanged"] as? Bool ?? before.map { Self.same($0, shot) } ?? false)
                             dead = still ? call : nil
                             stuck = still ? stuck + 1 : 0
                             let next = Self.leadsOn(out) // a focused field or a selected row usually needs a next step

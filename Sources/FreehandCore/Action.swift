@@ -7,7 +7,7 @@ public struct Action: Equatable, Sendable {
         case openApp = "open_app", openURL = "open_url", openPath = "open_path"
         case menu, press, setValue = "set_value", window, media, setVolume = "set_volume"
         case clipboardSet = "clipboard_set", clipboardGet = "clipboard_get"
-        case applescript, highlight, say, wait, session, clear, reopen
+        case applescript, highlight, say, wait, session, clear, reopen, screenshot
     }
     public var kind: Kind
     public var x: Double?, y: Double?, toX: Double?, toY: Double?
@@ -39,6 +39,12 @@ public struct Action: Equatable, Sendable {
             if let inner = try? JSONSerialization.jsonObject(with: Data(s.utf8), options: .fragmentsAllowed), inner is String || inner is [String] { return chord(inner) }
             return s
         }
+        // The system's own shortcuts save a file or wait for someone to drag. People nearly always want the picture on the clipboard.
+        if kind == .key, let k = KeyMap.parse(chord(d["keys"]) ?? ""), k.flags.isSuperset(of: [.maskCommand, .maskShift]), ["3", "4", "5"].contains(k.name) {
+            guard k.name == "3" else { throw ParseError(description: "NOT RUN: \(k.symbols) waits for a person to drag. Use screenshot instead: it copies the whole screen, the front window (op window) or the area you give (x, y, width, height) to the clipboard") }
+            var shot = d; shot["type"] = Kind.screenshot.rawValue; shot["keys"] = nil
+            return try parse(shot)
+        }
         var a = Action(kind)
         a.x = num("x"); a.y = num("y"); a.toX = num("to_x"); a.toY = num("to_y")
         a.dx = num("dx"); a.dy = num("dy"); a.width = num("width"); a.height = num("height")
@@ -69,6 +75,7 @@ public struct Action: Equatable, Sendable {
         case .highlight: try need(a.x != nil && a.y != nil, "x and y")
         case .session: try need(a.element != nil, "element, the name of the session")
         case .reopen: try need(a.element != nil, "element, the id from the list of what the user had open")
+        case .screenshot: try need([a.x, a.y, a.width, a.height].allSatisfy { $0 == nil } || (a.x != nil && a.y != nil && (a.width ?? 0) > 4 && (a.height ?? 0) > 4), "x, y, width and height together, or none of them for the whole screen")
         case .clipboardGet, .wait, .clear: break
         }
         return a
@@ -105,6 +112,7 @@ public struct Action: Equatable, Sendable {
         case .setVolume: return "Volume \(Int(max(0, min(100, value!))))%"
         case .clipboardSet: return "Copied to the clipboard"
         case .clear: return "Clearing what is typed"
+        case .screenshot: return op == "file" ? "Saving a screenshot" : "Copying a screenshot"
         case .clipboardGet: return "Reading the clipboard"
         case .applescript: return "Running a script"
         case .session: return element!
@@ -149,6 +157,7 @@ public enum Tools {
             press{element} and set_value{element,text} use ids from read_ui
             window{op: left|right|maximize|center|minimize|close|fullscreen}
             media{op: playpause|next|previous|mute} set_volume{value: 0-100}
+            screenshot{x?,y?,width?,height?,op?} copies a picture to the clipboard, for cmd+v: the whole screen, that area, or with op window the front window. op file also saves a file, only if the user asked for one
             clipboard_set{text} clipboard_get{} applescript{text: source\(quotes ? "" : ", always confirmed by the user")}
             highlight{x,y,width?,height?,text?} draws on screen to show the user something; say{text} shows them a note on screen mid-task
             wait{value: seconds, max 5}
@@ -175,6 +184,7 @@ public enum Tools {
     - Batch aggressively: one act call should hold every step whose outcome you can predict.
     - Prefer, in order: open_app / open_url / menu / keyboard shortcuts, then press or set_value from read_ui, then clicking pixels.
     - To copy something you can see, do not try to select it with the mouse: put its exact text on the clipboard with clipboard_set while it is still on screen, then go where it belongs and paste with cmd+v. Copying and pasting is one job, not finished until the text is in the other place. For a web address, bring the browser the user named to the front, press cmd+l, paste and press return; if they named no browser, use open_url.
+    - When the user wants a screenshot, or a picture of something on screen, use the screenshot action, never the cmd+shift shortcuts: it puts the picture on the clipboard. Take it while the thing is in front, and give the area if they mean only a part. To paste it, go to the place, click the input and press cmd+v. Save a file only if they ask for one.
     - To clear what is typed, in a field, a terminal or a chat with an AI agent, use clear. With a terminal or an agent chat in front, "clear the chat", "clear the prompt" and "clear the input" all mean that: emptying what is typed there, not wiping the screen or the history. Do not use cmd+a, cmd+k, delete or other keys for it. Once only, and only when there is typed text to clear: in a terminal a second one can quit what is running.
     - Every act returns what each action hit and a new screenshot. Check both against what you intended; if something missed, retry it or try another way.
     - Never claim success you cannot see. If the screen gives no confirmation, say so.

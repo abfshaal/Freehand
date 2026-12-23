@@ -502,6 +502,7 @@ public actor Agent {
         case .session: return a.text.map { "typed \"\(Past.clip($0, 400))\" in the terminal session \(a.element!)" } ?? "showed the terminal session \(a.element!)"
         case .clipboardSet: return "copied \"\(Past.clip(a.text!, 100))\""
         case .reopen: return "went back to\(on)"
+        case .screenshot: return "copied a picture of \(a.op == "window" ? "the front window" : a.x != nil ? "part of the screen" : "the screen") to the clipboard\(app)"
         case .menu, .openApp, .openURL, .openPath, .window, .media, .setVolume: return a.summary
         case .wait, .move, .scroll, .highlight, .clipboardGet: return nil
         }
