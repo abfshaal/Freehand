@@ -293,6 +293,29 @@ final class CoreTests: XCTestCase {
         let i = await hear(["Stop", "Stop the music"], "Stop the music.", acts: ["Stop the music."])
         XCTAssertFalse(i.cues.contains(.stop))
     }
+    func testAStopWithARequestDoesBoth() async {
+        // running: what the app is doing. A stop ends it, as in the app.
+        func hear(_ partials: [String], _ final: String, _ label: Heard, more: Bool) async -> [Cue] {
+            var cues: [Cue] = [], doing: String? = "clicking"
+            let c = Conversation(transcribe: { _ in "" }, classify: { _, _, _, partial in partial ? .wait : label }, asksMore: { _ in more })
+            c.onCue = { if case .caption = $0 { return }; if $0 == .stop { doing = nil }; cues.append($0) }
+            c.status = { (doing, nil) }
+            for p in partials { await c.take(p, final: false) }
+            await c.take(final, final: true)
+            return cues
+        }
+        let s = "Stop what you're doing and open the terminal."
+        for (partials, label) in [([], Heard.stop), (["Stop", "Stop what you're"], .stop), (["Stop", "Stop what you're"], .ignore)] {
+            let cues = await hear(partials, s, label, more: true)
+            XCTAssertEqual(cues.first, .stop)
+            guard case .request(let text, let whole, true, false)? = cues.last else { return XCTFail("the request was lost: \(cues)") }
+            XCTAssertTrue(text.hasPrefix(s)); XCTAssertEqual(whole, s)
+        }
+        let only = await hear([], "Stop what you're doing.", .stop, more: false)
+        XCTAssertEqual(only, [.stop])
+        let word = await hear(["Stop"], "Stop.", .stop, more: true)
+        XCTAssertTrue(word.allSatisfy { $0 == .stop }, "the bare word is never a request")
+    }
     func testScreenshotsAreTakenOutOfToolResults() {
         let s = CodexClient.split(Agent.result("ok", image: Data([1, 2])))
         XCTAssertEqual(s.images.count, 1); XCTAssertEqual(s.items.count, 1); XCTAssertEqual(s.items[0]["text"] as? String, "ok")

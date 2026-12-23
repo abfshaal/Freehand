@@ -68,9 +68,15 @@ public final class CodexClient: Backend, @unchecked Sendable {
         proc.arguments = Self.arguments(config: config)
         proc.currentDirectoryURL = cwd
         proc.standardInput = input; proc.standardOutput = output; proc.standardError = errors
-        output.fileHandleForReading.readabilityHandler = { [weak self] h in self?.receive(h.availableData) }
+        // Nothing to read means the other end closed. Unless reading stops then, both pipes call back without end, also after terminate().
+        output.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil } else { self?.receive(d) }
+        }
         errors.fileHandleForReading.readabilityHandler = { [weak self] h in
-            guard let self, let s = String(data: h.availableData, encoding: .utf8) else { return }
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            guard let self, let s = String(data: d, encoding: .utf8) else { return }
             self.lock.withLock { self.errorTail = String((self.errorTail + s).suffix(1500)) }
         }
         proc.terminationHandler = { [weak self] _ in self?.died() }

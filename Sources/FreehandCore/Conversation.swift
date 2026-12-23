@@ -25,6 +25,7 @@ public final class Conversation: @unchecked Sendable {
     public var question: () async -> String? = { nil }
     private let transcribe: ([Float]) async -> String, classify: (String, String?, String?, Bool) async -> Heard
     private let follow: (String, String, String) async -> Follow // the phrase, what is being dictated, the words before it
+    private let asksMore: (String) async -> Bool // whether a sentence that says stop also asks for something else
     private let lock = NSLock()
     private var pending = 0, chain: Task<Void, Never>?
     // Touched only from the chain, one step at a time.
@@ -36,8 +37,8 @@ public final class Conversation: @unchecked Sendable {
     private var noted: [(text: String, at: Date)] = []
     static let window = 20.0, promptTopic = "a prompt for another AI model"
 
-    public init(transcribe: @escaping ([Float]) async -> String, classify: @escaping (String, String?, String?, Bool) async -> Heard, follow: @escaping (String, String, String) async -> Follow = { _, _, _ in .more }) {
-        self.transcribe = transcribe; self.classify = classify; self.follow = follow
+    public init(transcribe: @escaping ([Float]) async -> String, classify: @escaping (String, String?, String?, Bool) async -> Heard, follow: @escaping (String, String, String) async -> Follow = { _, _, _ in .more }, asksMore: @escaping (String) async -> Bool = { _ in false }) {
+        self.transcribe = transcribe; self.classify = classify; self.follow = follow; self.asksMore = asksMore
     }
 
     /// Partial audio is dropped when the previous piece is still being worked on; a finished phrase never is.
@@ -125,6 +126,8 @@ public final class Conversation: @unchecked Sendable {
             if label == .wait, s.doing != nil { label = .act }
             // A description said while a task runs is most often about that task.
             if label == .note, s.doing != nil { label = .act }
+            // "Stop" was heard at the start of this sentence and obeyed. What follows it is still for Freehand, whatever it looks like now that nothing is running.
+            if halted, [.wait, .note, .ignore].contains(label) { label = .stop }
             if label != .wait { carry.clear() }
             if [.act, .chat].contains(label) { glued = cut; begun(full) }
             switch label {
@@ -134,7 +137,12 @@ public final class Conversation: @unchecked Sendable {
             case .note: noted.append((full, now)); await emit(.noted(full))
             case .wait: await emit(.unfinished(full))
             case .ignore: await emit(.ignored)
-            case .stop: await emit(.stop)
+            case .stop:
+                await emit(.stop)
+                // "Stop what you're doing and open the terminal": the stop comes first, then the rest is a request of its own.
+                guard Gate.rule(full, working: true, asked: false) != .stop, await asksMore(full) else { break }
+                glued = cut; begun(full)
+                await emit(.request(full + "\n(What was running has been stopped already. Do what else this asks for.)", whole: full, first: true, more: cut))
             }
             return
         }

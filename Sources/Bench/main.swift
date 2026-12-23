@@ -192,7 +192,7 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
             let t0 = Date(); var log: [String] = [], request = "", replies: [String] = []
             func stamp(_ s: String) { log.append(String(format: "%6.2f  ", Date().timeIntervalSince(t0)) + s) }
             var cues = 0, spoke = 0 // "until idle" first waits for the last phrase to be understood: the gate answers a moment after the words end
-            let talk = Conversation(transcribe: { heard.text(Int($0[0])) }, classify: { text, doing, said, partial in await gate.classify(text, doing: doing, assistantSaid: said, partial: partial) }, follow: { await gate.follow($0, dictating: $1, last: $2) })
+            let talk = Conversation(transcribe: { heard.text(Int($0[0])) }, classify: { text, doing, said, partial in await gate.classify(text, doing: doing, assistantSaid: said, partial: partial) }, follow: { await gate.follow($0, dictating: $1, last: $2) }, asksMore: { await gate.asksMore($0) })
             run.tap = { e in
                 switch e {
                 case .acting(let s): stamp("  act   \(s)")
@@ -207,7 +207,7 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
             talk.status = { await MainActor.run { (run.ended == nil ? "\(request) (working)" : nil, replies.last) } }
             func begin(_ text: String, shown: String, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) async {
                 request = shown; run.ended = nil
-                await agent.submit(text, dictation: dictation, whole: whole, drafting: drafting)
+                Task { await agent.submit(text, dictation: dictation, whole: whole, drafting: drafting) } // not waited for, as in the app
             }
             talk.onCue = { cue in await MainActor.run { () -> Task<Void, Never> in
                 if case .caption = cue { return Task {} }

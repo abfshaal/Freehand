@@ -12,7 +12,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
 
 @MainActor final class App: NSObject, NSApplicationDelegate {
     let overlay = Overlay(), desktop = MacDesktop(), monitor = TakeoverMonitor(), listener = Listener(), ollama = OllamaServer(), gate = Gate(), transcriber = Transcriber()
-    lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate, desktop] in await judge(gate, desktop, $0, $1, $2, $3) }, follow: { [gate] in await gate.follow($0, dictating: $1, last: $2) })
+    lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate, desktop] in await judge(gate, desktop, $0, $1, $2, $3) }, follow: { [gate] in await gate.follow($0, dictating: $1, last: $2) }, asksMore: { [gate] in await gate.asksMore($0) })
     var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
     var live = false, busy = false, idle: Timer?, lastUseful = Date()
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
@@ -216,7 +216,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         case .unfinished(let s): log("unfinished"); if !busy { overlay.show(.listening, s, "Go on…") }
         case .noted(let s): log("noted"); if !busy { overlay.show(.listening, s, "Noted. Say what to do with it.") }
         case .ignored: log("ignored"); if busy { overlay.show(.busy, request, "\(doing)   ·   Esc to stop") } else { rest(); await desktop.screen.end() }
-        case .stop: lastUseful = Date(); if busy { agent.stopFlag.set(); stop() } else { rest() }
+        case .stop: lastUseful = Date(); if busy { agent.stopFlag.set(); await halt() } else { rest() } // waits, so that it cannot hit the request that follows
         }
     }
 
@@ -242,9 +242,13 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         monitor.arm(true)
         Task { await agent.submit(text, dictation: dictation, whole: whole, drafting: drafting) }
     }
-    func stop() {
+    func stop() { Task { await halt() } }
+    func halt() async {
         overlay.answer(false); monitor.arm(false)
-        Task { await agent.stop() }
+        let ended = StopFlag(), limit = Date().addingTimeInterval(1)
+        Task { await agent.stop(); ended.set() }
+        // Not longer: the task being stopped may itself be waiting for the words that are being handled here.
+        while !ended.isSet, Date() < limit { try? await Task.sleep(for: .milliseconds(10)) }
     }
     func log(_ s: String) { if oneShot != nil { print(String(format: "%6.2fs  ", Date().timeIntervalSince(t0)) + s); fflush(stdout) } else { NSLog("Freehand: %@", s) } }
 

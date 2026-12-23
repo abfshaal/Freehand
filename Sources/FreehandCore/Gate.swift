@@ -92,6 +92,23 @@ public struct Gate: Sendable {
     dictating a message to Sam, last "see you at six", now "can you pass me the water?" -> ignore
     Reply with JSON only.
     """
+    /// For a sentence that stops the work under way: "stop that and open the terminal" is also a request.
+    static let after = """
+    The user told a voice assistant to stop what it is doing. You see their whole sentence (speech to text, may contain errors). Does the same sentence also ask for something to be done next? Pick one label:
+    more = besides stopping, it asks for something else: opening, going to, clicking, writing, sending, searching, reading, playing or changing something
+    nothing = it only stops or cancels, perhaps with a reason or a complaint
+    Examples:
+    "stop and open the notes" -> more
+    "stop what you're doing, go to the second tab" -> more
+    "no stop, I want the other window" -> more
+    "cancel that and tell me the time" -> more
+    "stop what you're doing" -> nothing
+    "stop pressing that button" -> nothing
+    "no stop, this is the wrong page" -> nothing
+    "stop, I will do it" -> nothing
+    "never mind, leave it" -> nothing
+    Reply with JSON only.
+    """
     /// A request cannot end on one of these, so the model is not even asked.
     static let hanging = Set("a an the my your this that these those to in on at of for from with into onto by and or then so but if i you we he she it's is are was can could would will please okay ok first next now just also open close go switch click press move make turn put set play start launch show find bring take get hide change scroll drag select pick choose use want need let like called named all some other".split(separator: " ").map(String.init))
     /// What follows these is content, so wait for the pause instead of acting on half of it.
@@ -144,6 +161,12 @@ public struct Gate: Sendable {
         // If the classifier is down, the words are typed, as they were before it was asked.
         await ask(Self.following, "The user is dictating: \(dictating.prefix(200))\nLast dictated: \"\(last.suffix(200))\"\nUser now said: \"\(text)\"") ?? .more
     }
+    /// Whether a sentence that says stop also asks for something else. If the classifier is down, only the stop counts.
+    public func asksMore(_ text: String) async -> Bool {
+        let a: After? = await ask(Self.after, "User said: \"\(text)\"")
+        return a == .more
+    }
+    enum After: String, CaseIterable { case more, nothing }
     private func ask<L: RawRepresentable & CaseIterable>(_ system: String, _ user: String) async -> L? where L.RawValue == String {
         let body: [String: Any] = [
             "model": model, "stream": false, "think": false, "keep_alive": "30m",
