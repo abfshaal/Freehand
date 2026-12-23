@@ -39,7 +39,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         desktop.onSay = { t in DispatchQueue.main.async { self.overlay.write(t) } }
         desktop.onPoint = { p, label, time, click in DispatchQueue.main.async { self.overlay.point(p, label, time, click: click) } }
         desktop.onBadge = { title, detail in DispatchQueue.main.async { self.overlay.showBadge(title, detail) } }
-        listener.onLevel = { l in DispatchQueue.main.async { self.overlay.state.level = l } }
+        listener.onLevel = { l in DispatchQueue.main.async { self.overlay.state.sound.add(l) } }
         let talk = self.talk
         talk.status = { [weak self] in await self?.status() ?? (nil, nil) }
         talk.question = { [weak self] in await self?.openQuestion() }
@@ -168,7 +168,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
                     let s = try AudioFile.samples(URL(fileURLWithPath: f)); Task { try? await self.listener.replay(s) }
                 } else { try await listener.start() }
                 guard live else { listener.stop(); return }
-                overlay.resting = { [weak self] in self?.rest() }; rest()
+                overlay.resting = { [weak self] in self?.rest() }
+                overlay.show(.listening, "Listening", "Just talk   ·   ⌃⌥Space to end", hideAfter: 5) // then only the bars
                 idle = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated { // never leave a forgotten microphone open
                         let quiet = AppSettings.quietMinutes()
@@ -183,7 +184,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         listener.stop()
         if let why { overlay.show(.done, why, "The microphone is off", hideAfter: 2) }
     }
-    func rest() { if live, !busy { overlay.show(.listening, "Listening", "Just talk   ·   ⌃⌥Space to end") } }
+    func rest() { if live, !busy { overlay.show(.listening, "Listening") } }
 
     func status() -> (doing: String?, said: String?) { (busy ? "\(request) (\(doing))" : nil, said) }
 
