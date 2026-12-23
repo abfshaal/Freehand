@@ -16,6 +16,8 @@ public enum Cue: Equatable, Sendable {
     case answer(Bool)
     /// Someone else is talking, or it cannot be told who. Their words go nowhere. over: they paused.
     case stranger(unclear: Bool, over: Bool)
+    /// The user wants what is waiting to be done now.
+    case goOn
 }
 
 /// Follows speech while it is being spoken and hands over each request as soon as it is clear, without waiting for a pause.
@@ -25,6 +27,12 @@ public final class Conversation: @unchecked Sendable {
     public var status: () async -> (doing: String?, said: String?) = { (nil, nil) }
     /// The question waiting for an OK on screen, if it was already there when this phrase began.
     public var question: () async -> String? = { nil }
+    /// Whether requests are waiting behind a question or a failure.
+    public var waiting: () async -> Bool = { false }
+    /// Whether someone is talking now.
+    public var talking: () async -> Bool = { false }
+    /// Words that were heard while a task ran and taken as not meant for Freehand.
+    public var onDropped: ((String) async -> Void)?
     /// Finds the owner's part of what was heard, when Freehand listens to one person only.
     public var pick: (([Float], _ final: Bool) async -> Picked)?
     private let transcribe: ([Float]) async -> String, classify: (String, String?, String?, Bool) async -> Heard
@@ -55,6 +63,8 @@ public final class Conversation: @unchecked Sendable {
             enqueue { await self.hear(samples, final: final, cut: cut) }
         }
     }
+    /// How long to wait for the rest of a message that broke off.
+    var patience = 3.0
     public func reset() { lock.withLock { enqueue { self.carry.clear(); self.next(); self.glued = false; self.mine = []; self.used = 0; self.dictating = false; self.drafting = false } } }
     /// A task just ended. People read what was typed before they go on, so the dictation window starts again here.
     public func worked() { lock.withLock { enqueue { self.openUntil = max(self.openUntil, Date().addingTimeInterval(Self.window)) } } }
@@ -96,9 +106,27 @@ public final class Conversation: @unchecked Sendable {
         let recent = noted.filter { now.timeIntervalSince($0.at) < 120 }.map(\.text); noted = []
         return recent.isEmpty ? s : s + "\n(Just before this the user said, without asking for anything yet: \"\(recent.joined(separator: " "))\". \"That\", \"this\" or \"it\" in the request most likely means those words.)"
     }
+    /// "Send the following message. We moved": the speech model ends a finished sentence with a mark, so without one more is coming, and half a message must not be sent.
+    static func breaksOff(_ s: String) -> Bool { Gate.isDictation(s) && s.last.map { $0.isLetter || $0.isNumber || $0 == "," } ?? false }
+    private func hold(_ text: String) {
+        Task {
+            try? await Task.sleep(for: .seconds(patience))
+            // Still speaking, or it ended a moment ago and is not in words yet: the rest may be on its way.
+            var quiet = 0
+            while quiet < 10 {
+                quiet = await talking() ? 0 : quiet + 1
+                lock.withLock { enqueue { if self.carry.text == text { self.carry.touch() } } }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            lock.withLock { enqueue {
+                guard self.carry.text == text else { return } // the rest came, or it was called off
+                self.carry.clear(); await self.take(text, final: true, held: true); self.next()
+            } }
+        }
+    }
     private func begun(_ text: String) { dictating = Gate.isDictation(text); topic = text; lastText = "" }
 
-    func take(_ heard: String, final: Bool, cut: Bool = false, now: Date = Date()) async {
+    func take(_ heard: String, final: Bool, cut: Bool = false, held: Bool = false, now: Date = Date()) async {
         // The speech model ends every piece with a full stop, also one cut in mid-sentence.
         let text = cut ? heard.trimmingCharacters(in: CharacterSet(charactersIn: " .…")) : heard
         let words = text.split(whereSeparator: \.isWhitespace).map(String.init), s = await status()
@@ -126,7 +154,7 @@ public final class Conversation: @unchecked Sendable {
                 default: break
                 }
                 // Whether the words belong to the text is a judgement, so a model makes it. A piece cut off in mid-speech, or the first words of a prompt, need no asking.
-                let kind: Follow = wasGlued ? .more : await follow(text, drafting ? Self.promptTopic : topic, lastText)
+                let kind: Follow = wasGlued ? .more : Gate.isSend(text) ? .command : await follow(text, drafting ? Self.promptTopic : topic, lastText)
                 if kind != .command { glued = cut }
                 switch kind {
                 case .more:
@@ -134,7 +162,7 @@ public final class Conversation: @unchecked Sendable {
                     if drafting { return await emit(.draft(text, continuing: true)) }
                     return await emit(.more(text, dictation: dictating))
                 case .change: return await emit(.change(text, draft: drafting))
-                case .ignore: return await emit(.ignored)
+                case .ignore: if s.doing != nil { await onDropped?(text) }; return await emit(.ignored)
                 case .done: drafting = false; dictating = false; return await emit(.ignored)
                 case .command: drafting = false // the dictation is over; these words are judged like any others, below
                 }
@@ -151,7 +179,10 @@ public final class Conversation: @unchecked Sendable {
                 return
             }
             carry.add(text)
-            let full = carry.text; var label = await classify(full, s.doing, s.said, false)
+            let full = carry.text
+            if s.doing == nil, Self.goesOn(text), await waiting() { carry.clear(); return await emit(.goOn) }
+            if !cut, !held, Self.breaksOff(full), Gate.rule(full, working: true, asked: false) == nil { await emit(.unfinished(full)); return hold(full) }
+            var label = await classify(full, s.doing, s.said, false)
             // While a task runs, a finished phrase that looks cut off is most often a correction ("no wait, make that medium"). The model that is working decides.
             if label == .wait, s.doing != nil { label = .act }
             // A description said while a task runs is most often about that task.
@@ -166,7 +197,7 @@ public final class Conversation: @unchecked Sendable {
             case .chat: await emit(.chat(withNotes(full, now)))
             case .note: noted.append((full, now)); await emit(.noted(full))
             case .wait: await emit(.unfinished(full))
-            case .ignore: await emit(.ignored)
+            case .ignore: if s.doing != nil { await onDropped?(full) }; await emit(.ignored)
             case .stop:
                 await emit(.stop)
                 // "Stop what you're doing and open the terminal": the stop comes first, then the rest is a request of its own.
@@ -195,6 +226,8 @@ public final class Conversation: @unchecked Sendable {
         sent = stable; carry.clear()
         await emit(.request(first ? withNotes(full, now) : full, whole: first ? full : whole, first: first, more: true))
     }
+
+    static func goesOn(_ s: String) -> Bool { ["go on", "continue", "carry on", "keep going", "next", "go on please", "please continue", "yes continue", "yes go on"].contains(Gate.plain(s)) }
 
     static func trim(_ w: ArraySlice<String>) -> String {
         let joins: Set<String> = ["and", "then", "so", "also", "okay", "ok", "um", "uh", ""]

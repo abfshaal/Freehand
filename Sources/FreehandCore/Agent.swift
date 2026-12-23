@@ -102,6 +102,7 @@ public actor Agent {
     private let approval: Approval
     private var asks = true // what the model was told when this conversation began
     private var held: (kind: String, after: Int, old: Bool)? // a step the user had not asked for. A yes said after it allows it, in this task or the next
+    private var untyped: String?       // text whose typing was cut short in this task
     private var told: Set<String> = [] // what this conversation has heard from the memory
     private var cameFrom = Place()     // where the user was when the request began
     private var wordsLead = false      // the request is a request, not text to type
@@ -199,6 +200,7 @@ public actor Agent {
             stopFlag.clear(); ui.show(.thinking)
             freshen()
             lastUse = Date(); task = Past(said: [text])
+            untyped = nil
             held = held.flatMap { $0.old ? nil : ($0.kind, 0, true) }
             wordsLead = !drafting && !dictation
             if memory?.isOn == true { cameFrom = await desktop.place() }
@@ -410,7 +412,19 @@ public actor Agent {
         coordinator.seenApp = c.appName
     }
 
+    /// Text that was cut short leaves the input empty or half full. Pressing return there would send that, and the model tends to say it was sent.
     private func runBatch(_ actions: [Action], route: TaskCoordinator.Route = .vision) async -> (String, Bool) {
+        let types: (Action) -> Bool = { [.type, .setValue].contains($0.kind) || ($0.kind == .session && $0.text != nil) }
+        if let t = untyped, !actions.contains(where: types), actions.contains(where: { $0.kind == .key && ["return", "enter"].contains($0.keys?.lowercased() ?? "") }) {
+            untyped = nil
+            return ("NOT RUN: the user spoke while you were typing, so this text did not go in completely: \"\(Past.clip(t, 200))\". Nothing was sent. Look at the input, empty it if part of the text is there, and if the user still wants it, type all of it before you do this step.", false)
+        }
+        let cut = StopFlag(stopFlag, coordinator.revision), (log, ok) = await batch(actions, route: route)
+        if ok { if actions.contains(where: types) { untyped = nil } }
+        else if cut.isSet, let i = actions.indices.first(where: { types(actions[$0]) && !log.contains("\($0 + 1). \(actions[$0].kind.rawValue): ") }) { untyped = actions[i].text }
+        return (log, ok)
+    }
+    private func batch(_ actions: [Action], route: TaskCoordinator.Route) async -> (String, Bool) {
         let cancelled = StopFlag(stopFlag, coordinator.revision)
         var log: [String] = []
         for (i, given) in actions.enumerated() {

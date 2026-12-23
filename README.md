@@ -20,6 +20,10 @@ Some everyday requests can only mean one thing, and Freehand does those at once 
 
 The larger model is either GPT-6.1 Terra through the Codex CLI, or an open model on a machine you control.
 
+### Saying more while it works
+
+A new instruction said while Freehand works, such as "open the browser", waits until the current task is done. The notch lists what is waiting. Corrections ("no, the other one"), answers and the rest of a sentence go to the running task at once. If a task fails or ends in a question, the waiting tasks pause: answer, or say "go on". "Stop" or Esc drops them all, and so do two minutes without a word from you. Which is which is decided by how a phrase begins ([TaskQueue.swift](Sources/FreehandCore/TaskQueue.swift)), so an unusual wording can go to the wrong place.
+
 ### Only your voice
 
 Off by default. In **Settings…** under Voice, read a short text aloud and Freehand learns what you sound like. After that, speech from other people is dropped before it is turned into text. It is a filter for a room with other people in it, not a lock: a recording of you passes, similar voices sometimes do, and words spoken over yours can get in. When others talk before, after or over you, Freehand looks for your part and leaves theirs out; it misses you when they are as loud as you or louder. Very short phrases are the hardest to tell apart, so Freehand is more lenient with them for a few seconds after you spoke. Anyone can say "stop" while a task runs; for that, short phrases are turned into text on your Mac and thrown away if they are anything else. The voice model is a 15 MB download.
@@ -107,7 +111,7 @@ open dist/Freehand.app
 | ⌃⌥Space | Start or end a conversation |
 | ⌃⌥T | Type a request |
 | ⌃⌥Y | Approve what Freehand is asking about, if you turned asking on |
-| Esc | Stop |
+| Esc | Stop, and drop the tasks that are waiting |
 
 ## Running fully locally with open models
 

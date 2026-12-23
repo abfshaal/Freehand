@@ -196,11 +196,12 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
             func stamp(_ s: String) { log.append(String(format: "%6.2f  ", Date().timeIntervalSince(t0)) + s) }
             var cues = 0, spoke = 0 // "until idle" first waits for the last phrase to be understood: the gate answers a moment after the words end
             let talk = Conversation(transcribe: { heard.text(Int($0[0])) }, classify: { text, doing, said, partial in await gate.classify(text, doing: doing, assistantSaid: said, partial: partial) }, follow: { await gate.follow($0, dictating: $1, last: $2) }, asksMore: { await gate.asksMore($0) })
+            var onEnd: ((String, Bool) -> Void)?
             run.tap = { e in
                 switch e {
                 case .acting(let s): stamp("  act   \(s)")
-                case .done(let s): stamp("  done  \(s)"); replies.append(s); talk.worked()
-                case .failed(let s): stamp("  FAILED \(s)")
+                case .done(let s): stamp("  done  \(s)"); replies.append(s); talk.worked(); onEnd?(s, false)
+                case .failed(let s): stamp("  FAILED \(s)"); onEnd?("", true)
                 case .stopped: stamp("  stopped")
                 case .trace(let s): if s.hasPrefix("quick:") || s.contains("NOT RUN") || s.contains("BLOCKED") { stamp("  note  \(s.prefix(200))") }
                 default: break
@@ -208,9 +209,28 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
             }
             run.flush = { await talk.finish() }
             talk.status = { await MainActor.run { (run.ended == nil ? "\(request) (working)" : nil, replies.last) } }
+            var queue = TaskQueue(), spoken = "", waits = false // as in the app
             func begin(_ text: String, shown: String, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) async {
                 request = shown; run.ended = nil
                 Task { await agent.submit(text, dictation: dictation, whole: whole, drafting: drafting) } // not waited for, as in the app
+            }
+            func waitsItsTurn(_ s: String, draft: Bool = false) -> Bool {
+                guard run.ended == nil else { waits = false; return false }
+                if !draft, !Turn.isNext(s, after: waits ? queue.items.last?.words ?? spoken : spoken) {
+                    if waits, queue.isFresh() || Turn.awaitsText(queue.items.last?.words ?? "") { queue.extend(s); return true }
+                    waits = false; return false
+                }
+                queue.add(s, draft: draft); waits = true; stamp("  queue \(queue.items.map(\.words))"); return true
+            }
+            func carriesOn(_ s: String, replacing: Bool = false) -> Bool {
+                guard waits, !queue.isEmpty else { waits = false; return false }
+                queue.extend(s, replacing: replacing); return true
+            }
+            func startNext(_ item: TaskQueue.Item?) {
+                guard let item else { return }
+                if queue.isEmpty { waits = false }
+                spoken = item.words; stamp("  next  \(item.words)"); request = item.words; run.ended = nil
+                Task { await begin(item.draft ? Agent.promptRequest(item.words, continuing: false) : item.words, shown: item.words, drafting: item.draft) }
             }
             talk.onCue = { cue in await MainActor.run { () -> Task<Void, Never> in
                 if case .caption = cue { return Task {} }
@@ -218,19 +238,32 @@ let goesOn = "\n(The user went on after a pause. Most likely this is more of the
                 return Task { @MainActor in
                     switch cue { // the same words the app adds
                     case .request(let text, let whole, let first, let more):
-                        var t = text
+                        if first ? waitsItsTurn(text) : carriesOn(whole, replacing: true) { return }
+                        spoken = whole; var t = text
                         if !first { t += "\n(Continues the same sentence. All of it: \"\(whole)\". Earlier parts are already with you.)" }
                         else if more { t += "\n(Heard so far; the user is still talking and may add to this.)" }
                         await begin(t, shown: whole, whole: first ? nil : whole)
-                    case .draft(let words, let continuing): await begin(Agent.promptRequest(words, continuing: continuing), shown: words, drafting: true)
-                    case .change(let words, let draft): await begin(Agent.changeRequest(words, draft: draft), shown: words, drafting: draft)
-                    case .more(let s, let dictation): await begin(s + (dictation ? goesOn : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
-                    case .chat(let s): await begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If they are only describing or explaining something and ask for nothing yet, type nothing and send nothing: answer in a word or two and wait, because they often say next what to do with it.)", shown: s)
-                    case .stop: if run.ended == nil { agent.stopFlag.set(); await agent.stop() }
+                    case .draft(let words, let continuing):
+                        if continuing ? carriesOn(words) : waitsItsTurn(words, draft: true) { return }
+                        spoken = words; await begin(Agent.promptRequest(words, continuing: continuing), shown: words, drafting: true)
+                    case .change(let words, let draft):
+                        if carriesOn(words) { return }
+                        spoken = words; await begin(Agent.changeRequest(words, draft: draft), shown: words, drafting: draft)
+                    case .more(let s, let dictation):
+                        if carriesOn(s) { return }
+                        spoken = s; await begin(s + (dictation ? goesOn : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
+                    case .chat(let s):
+                        if waitsItsTurn(s) { return }
+                        spoken = s; await begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If they are only describing or explaining something and ask for nothing yet, type nothing and send nothing: answer in a word or two and wait, because they often say next what to do with it.)", shown: s)
+                    case .goOn: startNext(queue.resume())
+                    case .stop: queue.clear(); waits = false; if run.ended == nil { agent.stopFlag.set(); await agent.stop() }
                     default: break
                     }
                 }
             }.value }
+            onEnd = { said, failed in if let item = queue.next(after: said, failed: failed) { startNext(item) } }
+            talk.talking = { await MainActor.run { run.speaking } }
+            talk.waiting = { await MainActor.run { queue.isPaused } }
             func idle() -> Bool { run.ended.map { Date().timeIntervalSince($0) > 1.2 } ?? false }
             for item in sc["say"] as! [Any] {
                 if let d = item as? JSON {

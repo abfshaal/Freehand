@@ -49,7 +49,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
     /// Server timings of each call, for measurements.
     public var onCall: ((JSON) -> Void)?
     private let lock = NSLock()
-    private var history: [JSON] = [], tools: [JSON] = [], threadID = "", steers: [String] = [], loop: Task<Void, Never>?
+    private var history: [JSON] = [], tools: [JSON] = [], threadID = "", steers: [String] = [], loop: Task<Void, Never>?, asking: Task<(Data, URLResponse), Error>?
     private var primer: (image: String, task: Task<Void, Never>)?
     public let primes = true
     private var window = 32_768 // tokens the server takes in one request; it says so in its model list
@@ -113,7 +113,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
             return [:]
         case "turn/steer":
             let t = (p["input"] as? [JSON] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
-            try lock.withLock { if loop == nil { throw CodexError(message: "no active turn") }; steers.append(t) }
+            try lock.withLock { if loop == nil { throw CodexError(message: "no active turn") }; steers.append(t); asking?.cancel() } // the reply being made knows nothing of this
             return [:]
         case "turn/interrupt": lock.withLock { loop?.cancel() }; return [:]
         default: throw CodexError(message: "unsupported \(method)")
@@ -267,6 +267,21 @@ public final class LocalClient: Backend, @unchecked Sendable {
         return try JSONSerialization.data(withJSONObject: base.merging(extra) { _, b in b }.merging(set) { _, b in b }, options: .sortedKeys)
     }
 
+    /// Cut short when the user says something new, so that they do not wait for an answer to their old words.
+    private func fetch(_ r: URLRequest) async throws -> (Data, URLResponse) {
+        let t = Task { try await URLSession.shared.data(for: r) }
+        lock.withLock { asking = t; if !steers.isEmpty { t.cancel() } }
+        defer { lock.withLock { asking = nil } }
+        return try await withTaskCancellationHandler { try await t.value } onCancel: { t.cancel() }
+    }
+    /// More of the text came and is not typed yet, and this would only press return.
+    static func sendsTooEarly(_ args: JSON, _ unmet: [String]) -> Bool {
+        let a = args["actions"] as? [JSON] ?? []
+        return unmet.contains { $0.contains("(The user went on after a pause.") && !Gate.isSend(spoken($0)) } && !a.contains { ["type", "set_value", "session"].contains($0["type"] as? String ?? "") }
+            && a.contains { $0["type"] as? String == "key" && ["return", "enter"].contains(($0["keys"] as? String ?? "").lowercased()) }
+    }
+    static func spoken(_ steer: String) -> String { String(steer.prefix { !$0.isNewline }) }
+
     /// Repair can await further model and AX calls. Check again at dispatch,
     /// including the intermediate steps used to open menus during repair.
     func dispatch(_ tool: String, _ args: JSON, thread: String, turn: String) async -> JSON {
@@ -286,10 +301,12 @@ public final class LocalClient: Backend, @unchecked Sendable {
             var steps = 0, checked = false, before: String?, stuck = 0, finished = false, typedAny = false, filled: Set<String> = [], used: [String: Int] = [:], told = 0
             if profile.help.notice || profile.help.controls > 0 { before = lock.withLock { Self.image(history.last) } }
             if profile.help.controls > 0 { let c = await controlList(turn); lock.withLock { if let l = history.popLast() { history.append(Self.adding(c, to: l)) } } }
+            var unmet: [String] = [], reminded = false, heldBack = false // said while this ran, with nothing done since
             var rounds = 0, waits = 0 // waiting for something to finish is not a step towards the limit
             while rounds < 40, waits < 60 {
                 let (msgs, t, id) = lock.withLock { () -> ([JSON], [JSON], String) in
                     for s in steers { history.append(["role": "user", "content": joined(s, typed: typedAny) ?? "The user just said, while you were working: \(s)"]) }
+                    unmet += steers.filter { !$0.contains("(Probably a question or remark") }; if !steers.isEmpty { reminded = false; heldBack = false }
                     steers = []; let h = Self.trimmed(history, keep: profile.keep, limit: profile.limit(for: size()))
                     return (profile.help.controls > 0 ? Self.latestControls(h) : h, tools, threadID)
                 }
@@ -299,7 +316,8 @@ public final class LocalClient: Backend, @unchecked Sendable {
                                       repeats > 0 && profile.help.retryTemperature > 0 ? ["temperature": profile.help.retryTemperature] : [:])
                 let began = Date()
                 let d: Data, x: URLResponse
-                do { (d, x) = try await URLSession.shared.data(for: r) } catch let e as URLError where e.code == .networkConnectionLost { (d, x) = try await URLSession.shared.data(for: r) } // an idle connection was closed under us
+                do { (d, x) = try await fetch(r) } catch let e as URLError where e.code == .networkConnectionLost { (d, x) = try await fetch(r) } // an idle connection was closed under us
+                catch where !Task.isCancelled && lock.withLock({ !steers.isEmpty }) { continue } // the user said more: ask again with that
                 try Task.checkCancellation()
                 guard (x as? HTTPURLResponse)?.statusCode == 200, let j = try JSONSerialization.jsonObject(with: d) as? JSON,
                       let m = (j["choices"] as? [JSON])?.first?["message"] as? JSON else { throw CodexError(message: "Local model: \(String(decoding: d.prefix(300), as: UTF8.self))") }
@@ -339,6 +357,9 @@ public final class LocalClient: Backend, @unchecked Sendable {
                         out = "NOT RUN: an earlier step failed. Replan from the new screenshot."
                     } else if lock.withLock({ !steers.isEmpty }) {
                         out = "NOT RUN: the user changed the request."
+                    } else if Self.sendsTooEarly(g.args, unmet), !heldBack {
+                        heldBack = true; missed = true
+                        out = "NOT RUN: the user went on with the text, and this is not typed yet: \(unmet.map { "\"\(Self.spoken($0))\"" }.joined(separator: " ")) Type that first, then do this step if it is still wanted."
                     } else if g.tool == "answer" {
                         let text = (g.args["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         if text.isEmpty, !said.isEmpty { final = said } else if text.isEmpty, let problem { final = problem } else if text.isEmpty, emptied < 2 { emptied += 1; out = "The answer was empty. Finish anything still undone, then call answer with one short sentence for the user: what you did, or what they asked to know." } else { final = text }
@@ -346,6 +367,11 @@ public final class LocalClient: Backend, @unchecked Sendable {
                         if final != nil {
                             _ = await dispatch("settle", [:], thread: id, turn: turn)
                             if lock.withLock({ !steers.isEmpty }) { final = nil; out = "NOT RUN: the user had not finished speaking. The rest of what they said follows." }
+                        }
+                        // It may answer for what it had just finished and pass over what was said meanwhile.
+                        if let f = final, !unmet.isEmpty, !reminded, !f.hasSuffix("?") {
+                            reminded = true; final = nil
+                            out = "Not finished yet. While you were working the user also said: \(unmet.map { "\"\(Self.spoken($0))\"" }.joined(separator: " ")) Nothing has been done since. If that asks for something, do it now. If it asks for nothing more, call answer again."
                         }
                         // Work done over and over: put the true number before the model once, or it stops early and says it did them all.
                         if final != nil, let n = Self.tally(used, request.components(separatedBy: "The user's request now:\n").last!), n.times != told {
@@ -370,7 +396,7 @@ public final class LocalClient: Backend, @unchecked Sendable {
                                           : await dispatch(g.tool, scaled, thread: id, turn: turn)
                         let items = res["contentItems"] as? [JSON] ?? []
                         map = res["map"] as? String
-                        if res["success"] as? Bool == false { missed = true; final = nil }
+                        if res["success"] as? Bool == false { missed = true; final = nil } else if g.tool == "act", !waiting { unmet = [] }
                         if profile.help.endOnDecline, let t = items.first?["text"] as? String, (early + [t]).contains(where: { $0.contains("The user DECLINED") }) { return finish(turn, "Not done: you said no.") }
                         out = toModel(items.compactMap { $0["text"] as? String }.joined(separator: "\n")); problem = Self.problem(out); shot = items.compactMap { $0["imageUrl"] as? String }.last ?? shot
                         if !early.isEmpty { out = toModel(early.joined(separator: "\n")) + "\n" + out }

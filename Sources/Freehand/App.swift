@@ -16,6 +16,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
     var live = false, busy = false, idle: Timer?, lastUseful = Date()
     let voice = VoiceSetup()
+    var queue = TaskQueue(), spoken = "", waits = false // waits: the latest words went to the queue, so what carries them on does too
     var stranger = false // the one talking now is not the owner, so nothing waits for them
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
     var phraseBegan = Date.distantPast, question: (text: String, shown: Date)?
@@ -45,6 +46,9 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         let talk = self.talk
         talk.status = { [weak self] in await self?.status() ?? (nil, nil) }
         talk.question = { [weak self] in await self?.openQuestion() }
+        talk.waiting = { [weak self] in await self?.queue.isPaused ?? false }
+        talk.talking = { [weak self] in await self?.isTalking ?? false }
+        talk.onDropped = { [weak self] s in await self?.dropped(s) }
         talk.pick = { [guardian = voice.guardian] in await guardian.pick($0, final: $1) }
         voice.beforeRecording = { [weak self] in if self?.live == true { self?.endLive("Conversation ended") } }
         talk.onCue = { [weak self] c in await self?.cue(c) }
@@ -149,9 +153,9 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     }
     func showModel() { let s = modelStatus.now; modelItem?.title = s.works ? "Model: \(s.name)" : s.name; modelItem?.toolTip = s.detail }
     func menuWillOpen(_ menu: NSMenu) { modelStatus.check() }
-    @objc func typeRequest() { overlay.ask { self.begin($0) } }
-    @objc func stopAction() { agent.stopFlag.set(); stop() }
-    @objc func newConversation() { Task { await agent.reset(); overlay.show(.done, "Started fresh", hideAfter: 2) } }
+    @objc func typeRequest() { overlay.ask { if !self.waitsItsTurn($0) { self.begin($0) } } }
+    @objc func stopAction() { if busy { agent.stopFlag.set(); stop() } else { forget() } }
+    @objc func newConversation() { queue.clear(); showQueue(); Task { await agent.reset(); overlay.show(.done, "Started fresh", hideAfter: 2) } }
     @objc func quit() { NSApp.terminate(nil) }
 
     // MARK: Live conversation
@@ -209,28 +213,38 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             overlay.show(busy ? .busy : .listening, s, busy ? "\(doing)   ·   Esc to stop" : "Listening")
         case .request(let text, let whole, let first, let more):
             lastUseful = Date(); log("request\(more ? " while still talking" : "")")
+            if first ? waitsItsTurn(text, open: more) : carriesOn(whole, replacing: true, open: more) { return }
+            spoken = whole
             var t = text
             if !first { t += "\n(Continues the same sentence. All of it: \"\(whole)\". Earlier parts are already with you.)" }
             else if more { t += "\n(Heard so far; the user is still talking and may add to this.)" }
             asked = whole.hasSuffix("?"); begin(t, shown: whole, whole: first ? nil : whole)
         case .draft(let words, let continuing):
-            lastUseful = Date(); asked = false
+            lastUseful = Date()
+            if continuing ? carriesOn(words) : waitsItsTurn(words, draft: true) { return }
+            asked = false; spoken = words
             begin(Agent.promptRequest(words, continuing: continuing), shown: words, drafting: true)
         case .change(let words, let draft):
-            lastUseful = Date(); asked = false; log("change")
+            lastUseful = Date(); log("change")
+            if carriesOn(words) { return }
+            asked = false; spoken = words
             begin(Agent.changeRequest(words, draft: draft), shown: words, drafting: draft)
         case .more(let s, let dictation):
             lastUseful = Date(); log("more\(dictation ? " dictation" : "")")
+            if carriesOn(s) { return }
+            spoken = s
             if overlay.isConfirming { tooEarly = true; overlay.answer(false) } // asked too soon: there is more to add first
             begin(s + (dictation ? "\n(The user went on after a pause. Most likely this is more of the text they are dictating: type it word for word after what you typed, in the same place, with a space between. Do not retype anything. If sending was part of the request, send once the text is complete. If this is clearly a new command, do that instead; if it is clearly meant for someone else, ignore it.)"
                                   : "\n(The same sentence goes on.)"), shown: s, dictation: dictation)
         case .chat(let s):
-            lastUseful = Date(); asked = true; log("question")
+            lastUseful = Date(); log("question")
+            if waitsItsTurn(s) { return }
+            asked = true; spoken = s
             begin("\(s)\n(Probably a question or remark for you: answer in text, and do not operate the Mac unless the answer needs it. If they are only describing or explaining something and ask for nothing yet, type nothing and send nothing: answer in a word or two and wait, because they often say next what to do with it.)", shown: s)
         case .answer(let yes): lastUseful = Date(); log(yes ? "approved by voice" : "declined by voice"); overlay.answer(yes)
         case .unfinished(let s): log("unfinished"); if !busy { overlay.show(.listening, s, "Go on…") }
         case .noted(let s): log("noted"); if !busy { overlay.show(.listening, s, "Noted. Say what to do with it.") }
-        case .ignored: log("ignored"); if busy { overlay.show(.busy, request, "\(doing)   ·   Esc to stop") } else { rest(); await desktop.screen.end() }
+        case .ignored: log("ignored"); if busy { if !overlay.state.detail.hasPrefix("Not for me") { overlay.show(.busy, request, "\(doing)   ·   Esc to stop") } } else { rest(); await desktop.screen.end() }
         case .stranger(let unclear, let over):
             stranger = true
             guard over else { return }
@@ -238,9 +252,64 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             if !busy {
                 if unclear { overlay.show(.listening, "Didn’t recognise your voice", "Say it again, a little longer", hideAfter: 2.5) }
                 await desktop.screen.end()
-            }
-        case .stop: lastUseful = Date(); if busy { agent.stopFlag.set(); await halt() } else { rest() } // waits, so that it cannot hit the request that follows
+            } else if unclear, !overlay.isConfirming { unheard("Didn’t recognise your voice") }
+        case .goOn: lastUseful = Date(); log("go on"); startNext(queue.resume())
+        case .stop: lastUseful = Date(); if !queue.isEmpty { forget() }; if busy { agent.stopFlag.set(); await halt() } else { rest() } // waits, so that it cannot hit the request that follows
         }
+    }
+
+    // MARK: What waits its turn
+
+    /// A new instruction said while something runs. It is done afterwards, on its own, so the model cannot take it for the task it is just finishing.
+    func waitsItsTurn(_ words: String, draft: Bool = false, open: Bool = false) -> Bool {
+        let said = String(words.prefix { !$0.isNewline })
+        guard busy, !overlay.isConfirming else { waits = false; return false }
+        // "The browser. No, Safari": the slip is in what was just asked for, not in what is running.
+        let next = draft || Turn.isNext(said, after: waits ? queue.items.last?.words ?? spoken : spoken)
+        if !next {
+            // The text of a message that is itself still waiting must not go into the one being written now.
+            if waits, queue.isFresh() || Turn.awaitsText(queue.items.last?.words ?? "") { return carriesOn(said, open: open) }
+            waits = false; return false
+        }
+        queue.add(said, draft: draft, open: open); waits = true
+        log("queued"); showQueue()
+        return true
+    }
+    /// More of something that is still waiting.
+    func carriesOn(_ words: String, replacing: Bool = false, open: Bool = false) -> Bool {
+        guard waits, !queue.isEmpty else { waits = false; return false }
+        queue.extend(words, replacing: replacing, open: open)
+        showQueue()
+        return true
+    }
+    func startNext(_ item: TaskQueue.Item?) {
+        showQueue()
+        guard let item else { return }
+        let last = queue.isEmpty; if last { waits = false } // what the user says next belongs to this one now
+        spoken = item.words; asked = item.words.hasSuffix("?"); log("next from the queue")
+        let text = item.draft ? Agent.promptRequest(item.words, continuing: false) : item.words + (item.open && last && isTalking ? "\n(Heard so far; the user is still talking and may add to this.)" : "")
+        begin(text, shown: item.words, drafting: item.draft, fromQueue: true)
+    }
+    /// Nothing that waited behind a question may start much later, when the user has moved on.
+    func holdQueue() {
+        guard let since = queue.pausedAt else { return }
+        log("queue held"); lastUseful = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in if let self, self.queue.pausedAt == since { self.forget() } }
+    }
+    func forget() {
+        let n = queue.items.count; queue.clear(); waits = false; showQueue()
+        if n > 0, !busy { overlay.show(.done, "Nothing is waiting now", n == 1 ? "One task was dropped" : "\(n) tasks were dropped", hideAfter: 2.5) }
+    }
+    func showQueue() { overlay.showQueue(queue.items.map(\.words), held: queue.isPaused) }
+    var isTalking: Bool { talking && !stranger }
+    /// Said while a task runs and taken as not meant for Freehand. Shown, so that nobody waits for something that was never passed on.
+    func dropped(_ words: String) {
+        guard busy else { return }
+        unheard("Not for me: “\(words)”")
+    }
+    func unheard(_ note: String) {
+        overlay.show(.busy, request, "\(note.replacingOccurrences(of: "·", with: " "))   ·   Esc to stop"); let shown = overlay.state.detail
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in if let self, self.busy, self.overlay.state.detail == shown { self.overlay.show(.busy, self.request, "\(self.doing)   ·   Esc to stop") } }
     }
 
     // MARK: Running
@@ -255,11 +324,11 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         guard monitor.isLive else { overlay.show(.error, "Can’t watch for Esc, so I won’t start", "Re-add Freehand under Accessibility", hideAfter: 8); if oneShot != nil { exit(2) }; return false }
         return true
     }
-    func begin(_ text: String, shown: String? = nil, dictation: Bool = false, whole: String? = nil, drafting: Bool = false) {
+    func begin(_ text: String, shown: String? = nil, dictation: Bool = false, whole: String? = nil, drafting: Bool = false, fromQueue: Bool = false) {
         guard ready() else { return }
         pieces += 1
         if overlay.isConfirming { Task { await agent.submit(text, drafting: drafting) }; return } // passed on; approving takes a clear yes (Gate.reply), ⌃⌥Y or the button
-        if !busy { overlay.clearNote(); tokens = (0, 0, 0); t0 = Date(); doing = "thinking" }
+        if !busy { queue.release(); if !fromQueue { overlay.clearNote() }; showQueue(); tokens = (0, 0, 0); t0 = Date(); doing = "thinking" }
         request = shown ?? text; busy = true
         overlay.show(.busy, request, "Thinking   ·   Esc to stop")
         monitor.arm(true)
@@ -290,10 +359,18 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
             if asked || s.count > 60 { overlay.show(.done, "Done", hideAfter: 1.5); overlay.write(s) }
             said = s; asked = false
             log("done: \(oneShot == nil ? "" : s)"); log("terra: \(tokens.calls) calls, \(tokens.all) tokens, \(tokens.fresh) not cached"); code = 0
-        case .stopped: overlay.show(.error, "Stopped", "You have control", hideAfter: 2.5); log("stopped"); code = 3
+        case .stopped:
+            let n = queue.items.count; queue.clear(); waits = false; showQueue()
+            overlay.show(.error, "Stopped", n == 0 ? "You have control" : "You have control  ·  \(n == 1 ? "the task" : "the \(n) tasks") waiting dropped too", hideAfter: 2.5); log("stopped"); code = 3
         case .failed(let s): overlay.show(.error, "Something went wrong", s, hideAfter: 8); log("failed: \(s)"); code = 1
         }
         busy = false; monitor.arm(false); overlay.restPointer(); talk.worked()
+        if !queue.isEmpty, oneShot == nil {
+            var ended = "", failed = false
+            if case .done(let s) = e { ended = s } else { failed = true }
+            if let item = queue.next(after: ended, failed: failed) { return startNext(item) }
+            showQueue(); holdQueue()
+        }
         Task {
             await desktop.screen.end()
             if oneShot != nil, let code { await agent.shutdown(); exit(code) }

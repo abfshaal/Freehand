@@ -103,13 +103,13 @@ extension Color {
 /// The black island at the top of the screen. On a Mac with a camera notch it grows out of that; elsewhere it hangs from the edge.
 struct NotchView: View {
     @ObservedObject var s: OverlayState
-    static let size = CGSize(width: 520, height: 190)
+    static let size = CGSize(width: 520, height: 290)
     private var color: Color { switch s.mode { case .done: .notchGreen; case .error: .notchAmber; default: .notchBlue } }
     private var text: NotchText { NotchText(s.mode, s.title, s.detail) }
     private var spring: Animation { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.78) }
 
     var body: some View {
-        let t = text, tall = t.isTall, camera = s.camera
+        let t = text, tall = t.isTall || !s.queue.isEmpty, camera = s.camera
         let width: CGFloat = tall ? max(400, camera + 170) : camera > 0 ? camera + 110 : 210
         let shape = NotchShape(radius: tall ? 22 : 13)
         VStack(spacing: 0) {
@@ -127,6 +127,7 @@ struct NotchView: View {
                             .contentTransition(.opacity)
                     }
                     if !t.note.isEmpty { Text(t.note).font(.system(size: 12, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.55)).lineLimit(2) }
+                    if !s.queue.isEmpty { waiting.padding(.top, camera > 0 || t.isTall ? 6 : 0).transition(.opacity) }
                 }
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 1).padding(.bottom, 13).geometryGroup()
@@ -144,8 +145,25 @@ struct NotchView: View {
                 .shadow(color: color.opacity(s.isOpen ? 0.28 : 0), radius: 12, y: 3).shadow(color: .black.opacity(s.isOpen ? 0.35 : 0), radius: 8, y: 3)
         }
         .frame(width: Self.size.width, height: Self.size.height, alignment: .top)
-        .animation(spring, value: s.isOpen).animation(s.isOpen ? spring : nil, value: t).animation(s.isOpen ? spring : nil, value: s.mode)
+        .animation(spring, value: s.isOpen).animation(s.isOpen ? spring : nil, value: t).animation(s.isOpen ? spring : nil, value: s.mode).animation(s.isOpen ? spring : nil, value: s.queue).animation(s.isOpen ? spring : nil, value: s.held)
         .environment(\.colorScheme, .dark)
+    }
+
+    /// What comes after this, so that the user can see it was heard.
+    private var waiting: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Rectangle().fill(.white.opacity(0.14)).frame(height: 1).padding(.bottom, 2)
+            ForEach(Array(s.queue.prefix(3).enumerated()), id: \.offset) { i, words in
+                HStack(spacing: 8) {
+                    Text("\(i + 1)").font(.system(size: 10, weight: .bold, design: .rounded)).foregroundStyle(s.held ? Color.notchAmber : .notchBlue)
+                        .frame(width: 16, height: 16).background(Circle().fill((s.held ? Color.notchAmber : .notchBlue).opacity(0.18)))
+                    Text(words).font(.system(size: 12.5, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(i == 0 ? 0.85 : 0.6)).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    if i == 0 { Text(s.held ? "say “go on”" : "next").font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(s.held ? Color.notchAmber : .white.opacity(0.4)).fixedSize() }
+                }.transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if s.queue.count > 3 { Text("and \(s.queue.count - 3) more").font(.system(size: 11, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.45)).padding(.leading, 24) }
+        }
     }
 
     @ViewBuilder private var icon: some View {

@@ -11,6 +11,9 @@ import SwiftUI
     /// The width of the camera notch, 0 without one, and the height of the menu bar.
     @Published var camera: CGFloat = 0
     @Published var bar: CGFloat = 30
+    /// What the user asked for that waits its turn, first one first, and whether it waits for a word from them.
+    @Published var queue: [String] = []
+    @Published var held = false
     let sound = SoundLevel()
 }
 
@@ -121,6 +124,11 @@ private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true }
             }
             hide = w; DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: w)
         }
+    }
+
+    func showQueue(_ words: [String], held: Bool) {
+        if state.queue != words { state.queue = words }
+        if state.held != held { state.held = held }
     }
 
     func hidePill() { hide?.cancel(); closeNotch { $0.state.mode = .idle } } // its words stay until it has shrunk away

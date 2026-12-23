@@ -140,6 +140,10 @@ public struct Gate: Sendable {
         s.lowercased().replacingOccurrences(of: "’", with: "'").components(separatedBy: CharacterSet.letters.union(.decimalDigits).union(CharacterSet(charactersIn: "'")).inverted).filter { !$0.isEmpty }.joined(separator: " ")
     }
     /// Cases that must not depend on a model: stopping has to be instant and certain.
+    /// Only an instruction to send what was written, and nothing else: "so now go ahead and send it". Never part of the text itself.
+    static func isSend(_ s: String) -> Bool {
+        plain(s).range(of: #"^(?:(?:uh|um|so|and|then|now|okay|ok|yes|yeah|alright|please|just|you can|can you|i want you to) )*(?:go ahead and (?:then )?)?(?:(?:send|submit) (?:it|that|this|the (?:prompt|message))|send|submit|(?:press|hit) (?:enter|return|send))(?: (?:now|please|off|then|for me|to (?:him|her|them)))*$"#, options: .regularExpression) != nil
+    }
     public static func rule(_ text: String, working: Bool, asked: Bool) -> Heard? {
         let p = plain(text)
         if stops.contains(p) { return .stop }
@@ -151,6 +155,7 @@ public struct Gate: Sendable {
     public func classify(_ text: String, doing: String?, assistantSaid: String?, partial: Bool = false) async -> Heard {
         let asked = assistantSaid?.trimmingCharacters(in: .whitespaces).hasSuffix("?") == true
         if let r = Self.rule(text, working: doing != nil, asked: asked) { return r }
+        if !partial, doing != nil, Self.isSend(text) { return .act }
         var user = "Assistant is currently: \(doing ?? "idle")\n"
         if asked, let a = assistantSaid { user += "Assistant just asked: \"\(a.suffix(200))\"\n" }
         user += "User said: \"\(text)\""
@@ -217,5 +222,6 @@ public struct Utterance: Sendable {
         since = now
     }
     public mutating func clear() { text = "" }
+    mutating func touch(now: Date = Date()) { since = now }
     func joined(with s: String) -> String { var u = self; u.add(s); return u.text }
 }
