@@ -293,6 +293,17 @@ final class CoreTests: XCTestCase {
         let i = await hear(["Stop", "Stop the music"], "Stop the music.", acts: ["Stop the music."])
         XCTAssertFalse(i.cues.contains(.stop))
     }
+    func testRunningModelNamesWhatIsAtWork() {
+        let d = UserDefaults(suiteName: "running-model")!; d.removePersistentDomain(forName: "running-model")
+        XCTAssertEqual(RunningModel(.terra(model: "gpt-6.1-terra", effort: "low")).name, "GPT-6.1 Terra")
+        let s = Brain.server(URL(string: "http://127.0.0.1:8961/v1")!)
+        XCTAssertEqual(RunningModel(s, server: .serves("some-model")).name, "some-model")
+        XCTAssertEqual(RunningModel(s, server: .serves("some-model")).detail, "Your model server at 127.0.0.1:8961")
+        XCTAssertFalse(RunningModel(s, server: .silent).works)
+        XCTAssertNil(RunningModel.usual(d, env: [:]))
+        XCTAssertEqual(RunningModel.usual(d, env: ["FREEHAND_LOCAL_URL": "127.0.0.1:8961"]), .terra(model: "gpt-6.1-terra", effort: "low"))
+    }
+
     func testAStopWithARequestDoesBoth() async {
         // running: what the app is doing. A stop ends it, as in the app.
         func hear(_ partials: [String], _ final: String, _ label: Heard, more: Bool) async -> [Cue] {

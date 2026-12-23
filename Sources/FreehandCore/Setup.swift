@@ -39,6 +39,32 @@ public struct Preferences: Equatable, Sendable {
     }
 }
 
+/// Which model is at work, in words for the menu and the Settings window.
+public struct RunningModel: Equatable, Sendable {
+    public enum Server: Equatable, Sendable { case asking, serves(String), silent }
+    public let name: String, detail: String, works: Bool
+
+    public init(_ brain: Brain, server: Server = .asking) {
+        switch brain {
+        case .terra(let model, let effort):
+            name = model.split(separator: "-").enumerated().map { $0 == 0 ? $1.uppercased() : $0 == 1 ? "-\($1)" : " \($1.capitalized)" }.joined()
+            detail = "Through your ChatGPT account, \(effort) effort"; works = true
+        case .server(let url):
+            let at = (url.host ?? url.absoluteString) + (url.port.map { ":\($0)" } ?? "")
+            switch server {
+            case .asking: name = "Asking the model server…"; detail = "Your model server at \(at)"; works = true
+            case .serves(let n): name = n; detail = "Your model server at \(at)"; works = true
+            case .silent: name = "Model server not answering"; detail = "Nothing answers at \(at)"; works = false
+            }
+        }
+    }
+    /// What the next ordinary start uses, when launch variables chose something else for this one.
+    public static func usual(_ d: UserDefaults = .standard, env: [String: String] = ProcessInfo.processInfo.environment) -> Brain? {
+        let usual = Preferences.load(d, env: [:]).brain
+        return Preferences.load(d, env: env).brain == usual ? nil : usual
+    }
+}
+
 /// Where Freehand keeps the tools it downloads for the user.
 public enum Paths {
     public static var support: URL {

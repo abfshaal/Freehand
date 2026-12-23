@@ -86,7 +86,7 @@ Download `Freehand-<version>.dmg` from [Releases](https://github.com/abfshaal/Fr
 
 Nothing needs Terminal or Homebrew, and nothing is installed outside `~/Library/Application Support/Freehand`. A Codex or Ollama you already installed is used instead.
 
-**Settings…** (⌘,) in the menu bar menu has start at login, when the microphone turns itself off, what Freehand remembers, update checks, the shortcuts, and privacy. **Setup and health check…** opens the setup window again.
+The first line of the menu bar menu names the model at work, and says so when your model server does not answer. **Settings…** (⌘,) shows it too, and has start at login, when the microphone turns itself off, what Freehand remembers, update checks, the shortcuts, and privacy. **Setup and health check…** opens the setup window again.
 
 To build from source instead, with Swift 6:
 

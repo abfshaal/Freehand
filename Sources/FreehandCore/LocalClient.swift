@@ -60,13 +60,19 @@ public final class LocalClient: Backend, @unchecked Sendable {
         self.url = url; size = imageSize; if let profile { self.profile = profile }
     }
     public func start(cwd: URL) async throws {
-        var r = URLRequest(url: url.appendingPathComponent("models"), timeoutInterval: 5); r.httpMethod = "GET"
-        guard let (d, x) = try? await URLSession.shared.data(for: r), (x as? HTTPURLResponse)?.statusCode == 200 else { throw CodexError(message: "The local model is not reachable at \(url.absoluteString)") }
-        let card = (((try? JSONSerialization.jsonObject(with: d)) as? JSON)?["data"] as? [JSON])?.first
-        model = card?["id"] as? String ?? "local"
-        if let n = (card?["max_model_len"] as? NSNumber)?.intValue, n >= 16_384 { window = n }
+        guard let card = await Self.card(url) else { throw CodexError(message: "The local model is not reachable at \(url.absoluteString)") }
+        model = card["id"] as? String ?? "local"
+        if let n = (card["max_model_len"] as? NSNumber)?.intValue, n >= 16_384 { window = n }
         profile = .named(model)
     }
+    /// What the server says about the model it serves; nil when it does not answer.
+    private static func card(_ url: URL) async -> JSON? {
+        var r = URLRequest(url: url.appendingPathComponent("models"), timeoutInterval: 5); r.httpMethod = "GET"; r.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (d, x) = try? await URLSession.shared.data(for: r), (x as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return (((try? JSONSerialization.jsonObject(with: d)) as? JSON)?["data"] as? [JSON])?.first ?? [:]
+    }
+    /// The name of the model the server runs right now; nil when it does not answer.
+    public static func served(_ url: URL) async -> String? { await card(url).map { $0["id"] as? String ?? "unnamed model" } }
     public func terminate() { lock.withLock { loop?.cancel(); loop = nil } }
 
     public func request(_ method: String, _ p: JSON) async throws -> JSON {

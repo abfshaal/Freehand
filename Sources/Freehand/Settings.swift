@@ -3,6 +3,23 @@ import FreehandCore
 import FreehandMac
 import SwiftUI
 
+/// The model at work, for the menu and Settings. A server is asked each time one of them opens, since it can change or stop.
+@MainActor final class ModelStatus: ObservableObject {
+    @Published var now = RunningModel(Preferences.load().brain)
+    var onChange: (() -> Void)?
+    func check() {
+        guard case .server(let u) = Preferences.load().brain else { return }
+        Task { let n = await LocalClient.served(u); now = RunningModel(.server(u), server: n.map { .serves($0) } ?? .silent); onChange?() }
+    }
+    /// Launch variables chose this model for one start only: say what an ordinary start brings back.
+    var note: String? {
+        RunningModel.usual().map { b in
+            if case .terra = b { return "Chosen for this start only. Opened the usual way, Freehand uses \(RunningModel(b).name)." }
+            return "Chosen for this start only. Opened the usual way, Freehand uses the model server from Setup."
+        }
+    }
+}
+
 @MainActor final class SettingsModel: ObservableObject {
     @Published var startsAtLogin = SetupWindow.startsAtLogin
     @Published var loginNote: String?
@@ -54,6 +71,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var m: SettingsModel
+    @ObservedObject var status: ModelStatus
     var body: some View {
         TabView {
             general.tabItem { Label("General", systemImage: "gearshape") }
@@ -63,6 +81,17 @@ struct SettingsView: View {
 
     var general: some View {
         Form {
+            Section("Model in use") {
+                HStack(spacing: 10) {
+                    Circle().fill(status.now.works ? .green : .red).frame(width: 9, height: 9).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(status.now.name).font(.headline).textSelection(.enabled)
+                        Text(status.now.detail).font(.caption).foregroundStyle(.secondary)
+                        if let n = status.note { Text(n).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    Spacer(); Button("Change…") { m.openSetup() }
+                }
+            }
             Section {
                 Toggle("Open Freehand when you log in", isOn: Binding(get: { m.startsAtLogin }, set: { m.setLogin($0) }))
                 if let n = m.loginNote { Text(n).font(.caption).foregroundStyle(.red) }
@@ -145,10 +174,10 @@ struct SettingsView: View {
 
 @MainActor final class SettingsWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
-    func show(memory: Memory, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
-        NSApp.activate(ignoringOtherApps: true)
+    func show(status: ModelStatus, memory: Memory, onRemember: @escaping (Bool) -> Void, openLearn: @escaping () -> Void, openSetup: @escaping () -> Void) {
+        NSApp.activate(ignoringOtherApps: true); status.check()
         if let window { window.makeKeyAndOrderFront(nil); return }
-        let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(m: SettingsModel(memory: memory, onRemember: onRemember, openLearn: openLearn, openSetup: openSetup))))
+        let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(m: SettingsModel(memory: memory, onRemember: onRemember, openLearn: openLearn, openSetup: openSetup), status: status)))
         w.title = "Freehand Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.delegate = self; w.center()
         window = w; w.makeKeyAndOrderFront(nil)
     }

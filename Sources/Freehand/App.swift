@@ -10,7 +10,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     return await gate.classify(text, doing: doing, assistantSaid: said, partial: partial)
 }
 
-@MainActor final class App: NSObject, NSApplicationDelegate {
+@MainActor final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let overlay = Overlay(), desktop = MacDesktop(), monitor = TakeoverMonitor(), listener = Listener(), ollama = OllamaServer(), gate = Gate(), transcriber = Transcriber()
     lazy var talk = Conversation(transcribe: { [transcriber] in (try? await transcriber.transcribe($0)) ?? "" }, classify: { [gate, desktop] in await judge(gate, desktop, $0, $1, $2, $3) }, follow: { [gate] in await gate.follow($0, dictating: $1, last: $2) }, asksMore: { [gate] in await gate.asksMore($0) })
     var agent: Agent!, item: NSStatusItem?, request = "", doing = "thinking", oneShot: String?, t0 = Date()
@@ -18,7 +18,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     var talking = false, lastSpeech = Date.distantPast, pieces = 0, tooEarly = false
     var phraseBegan = Date.distantPast, question: (text: String, shown: Date)?
     var said = "", asked = false, tokens = (all: 0, fresh: 0, calls: 0), session = 0, tokenItem: NSMenuItem?
-    let setup = SetupWindow(), settings = SettingsWindow()
+    let setup = SetupWindow(), settings = SettingsWindow(), modelStatus = ModelStatus()
+    var modelItem: NSMenuItem?
     let memory = Memory(on: AppSettings.remembers(Preferences.load().brain))
     lazy var watcher = Watcher(desktop: desktop, memory: memory)
     lazy var learn = LearnWindow(model: LearnModel(mac: MacLearn(desktop: desktop), memory: memory))
@@ -91,7 +92,7 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
     func applicationWillTerminate(_ n: Notification) { let a = agent!; learn.model.stop(); listener.stop(); ollama.terminate(); Task.detached { await a.shutdown() }; usleep(100_000) }
 
     @objc func openSetup() { setup.show(gate: gate, ollama: ollama, transcriber: transcriber) }
-    @objc func openSettings() { settings.show(memory: memory, onRemember: { [weak self] on in self?.remember(on) }, openLearn: { [weak self] in self?.openLearn() }) { [weak self] in self?.openSetup() } }
+    @objc func openSettings() { settings.show(status: modelStatus, memory: memory, onRemember: { [weak self] on in self?.remember(on) }, openLearn: { [weak self] in self?.openLearn() }) { [weak self] in self?.openSetup() } }
     func remember(_ on: Bool) { AppSettings.setRemembers(on, Preferences.load().brain); memory.isOn = on; Task { await agent.share(on) } }
     @objc func openLearn() {
         learn.model.openSetup = { [weak self] in self?.openSetup() }
@@ -126,6 +127,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         i.button?.image = NSImage(systemSymbolName: "hand.point.up.left.fill", accessibilityDescription: "Freehand")
         let m = NSMenu()
         func add(_ t: String, _ s: Selector?) { let x = NSMenuItem(title: t, action: s, keyEquivalent: ""); x.target = self; m.addItem(x) }
+        add("", nil); modelItem = m.items.last; m.addItem(.separator()); showModel()
+        modelStatus.onChange = { [weak self] in self?.showModel() }; modelStatus.check(); m.delegate = self
         add("Start / end conversation  ⌃⌥Space", #selector(toggleLive)); add("Type a request  ⌃⌥T", #selector(typeRequest)); add("Stop  Esc", #selector(stopAction))
         add("New conversation", #selector(newConversation)); m.addItem(.separator())
         add("Learn my apps…", #selector(openLearn)); learnItem = m.items.last; m.addItem(.separator())
@@ -138,6 +141,8 @@ func judge(_ gate: Gate, _ desktop: MacDesktop, _ text: String, _ doing: String?
         m.addItem(.separator()); add("Quit Freehand", #selector(quit)); m.items.last?.keyEquivalent = "q"
         i.menu = m; item = i
     }
+    func showModel() { let s = modelStatus.now; modelItem?.title = s.works ? "Model: \(s.name)" : s.name; modelItem?.toolTip = s.detail }
+    func menuWillOpen(_ menu: NSMenu) { modelStatus.check() }
     @objc func typeRequest() { overlay.ask { self.begin($0) } }
     @objc func stopAction() { agent.stopFlag.set(); stop() }
     @objc func newConversation() { Task { await agent.reset(); overlay.show(.done, "Started fresh", hideAfter: 2) } }
